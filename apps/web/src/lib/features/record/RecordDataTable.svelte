@@ -227,7 +227,9 @@
 				<span class="phone-after">{@render phone.after(row)}</span>{/if}{#if empty && line}
 				<span class="phone-line">{line}</span>{/if}
 		</div>
-		{#if valued}<span class="phone-value">{@render phoneValue(row)}</span>{/if}
+		{#if valued}<span class="phone-value" class:phone-value-body={valueColumn?.font === 'body'}
+				>{@render phoneValue(row)}</span
+			>{/if}
 		{#if !empty && (line || phone?.reserveLine)}
 			<p class="phone-line phone-under" class:reserve-line={phone?.reserveLine}>{line}</p>
 		{/if}
@@ -377,7 +379,11 @@
 	.phone-row {
 		display: grid;
 		/* The value keeps at most 30% of the row, so the name's column stays wide enough to read. */
-		grid-template-columns: minmax(0, 1fr) var(--phone-value-track, fit-content(30%));
+		/* The name's track never falls under a touch target, however wide the value is. */
+		grid-template-columns: minmax(var(--size-tap-min), 1fr) var(
+				--phone-value-track,
+				fit-content(30%)
+			);
 		align-items: center;
 		column-gap: 0.5rem;
 		row-gap: 0.125rem;
@@ -385,7 +391,10 @@
 		line-height: 1.5;
 	}
 	.phone-row.lead {
-		grid-template-columns: auto minmax(0, 1fr) var(--phone-value-track, fit-content(30%));
+		grid-template-columns: auto minmax(var(--size-tap-min), 1fr) var(
+				--phone-value-track,
+				fit-content(30%)
+			);
 	}
 
 	.reserved-reading {
@@ -465,6 +474,10 @@
 		font-weight: 600;
 		font-variant-numeric: tabular-nums;
 		text-align: end;
+	}
+	/* A phone row reads its value in the column's own font: words in the body font. */
+	.phone-value-body {
+		font-family: var(--font-body);
 	}
 	/* The name wraps inside the text column, and plates follow it as words. */
 	.phone-link {

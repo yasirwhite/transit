@@ -561,7 +561,7 @@
 		)}{/snippet}
 	{#snippet counted(row: Ranked)}
 		{#each rankingCountLines(row.entry, measure, locale) as reading (reading)}<span
-				class="block font-sans text-small text-right @min-[48rem]:whitespace-nowrap">{reading}</span
+				class="block text-small text-right @min-[48rem]:whitespace-nowrap">{reading}</span
 			>{/each}
 	{/snippet}
 	{#snippet range(row: Ranked, showVerdict = true)}
@@ -578,7 +578,7 @@
 				measure,
 				locale,
 			)}
-			<div class="inline-grid min-w-0 max-w-full font-sans">
+			<div class="inline-grid min-w-0 max-w-full">
 				<ChartDetails
 					label={row.label}
 					readings={[
@@ -609,8 +609,10 @@
 						{caption}
 					/>
 				</ChartDetails>
+				<!-- The range is a figure; the verdict under it is words. -->
 				{#if verdict && !quietVerdict.has(row.id)}<span
-						class={showVerdict ? 'text-small text-muted-foreground' : 'sr-only'}>{verdict}</span
+						class={showVerdict ? 'font-sans text-small text-muted-foreground' : 'sr-only'}
+						>{verdict}</span
 					>{/if}
 			</div>
 		{:else}<span class="sr-only">{t('Range unavailable', 'Plage indisponible')}</span>{/if}
@@ -629,6 +631,7 @@
 			align: 'end',
 			width: '1%',
 			cell: counted,
+			font: 'body',
 		},
 		...(bounded.length
 			? [
@@ -769,9 +772,7 @@
 	{@const title = excludedTitle}
 	{@const shown = excludedRows(data, identities)}
 	{#if data.excluded.length}
-		{#snippet reason(row: Excluded)}<span class="font-sans"
-				>{exclusionText(row.entry, measure, locale)}</span
-			>{/snippet}
+		{#snippet reason(row: Excluded)}{exclusionText(row.entry, measure, locale)}{/snippet}
 		{@const without = t(
 			'Departures on lines without live data are excluded.',
 			'Les départs des lignes sans données en direct sont exclus.',
@@ -795,7 +796,7 @@
 					{title}
 					{rowHeader}
 					rows={shown}
-					columns={[{ key: 'reason', header: t('Reason', 'Motif'), cell: reason }]}
+					columns={[{ key: 'reason', header: t('Reason', 'Motif'), cell: reason, font: 'body' }]}
 					phone={{
 						line: (row) =>
 							rowSentence([row.detail, exclusionText(row.entry, measure, locale)], locale),
