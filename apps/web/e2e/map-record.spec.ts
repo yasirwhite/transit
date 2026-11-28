@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Locator } from '@playwright/test';
+import { captureFixture, captureUrl, captureVehicle } from './capture-fixture';
 import { recordMapFixture, recordMapPeriod } from './map-record-fixture';
 import {
 	closeMapControls,
@@ -15,6 +16,71 @@ async function pickLine(page: Page, input: Locator, code: string) {
 		.getByRole('option', { name: new RegExp(`^${code}\\b`) })
 		.click();
 }
+
+test('switches Live and Record in place while the Record answer is pending', async ({ page }) => {
+	await recordMapFixture(page);
+	const reportTime = Date.parse('2026-11-23T15:59:23Z');
+	await page.route(captureUrl, (route) =>
+		route.fulfill({
+			json: captureFixture(reportTime, { vehicle_positions: [captureVehicle(reportTime)] }),
+		}),
+	);
+	let releaseAnswer = () => {};
+	const answerHeld = new Promise<void>((resolve) => (releaseAnswer = resolve));
+	await page.route('**/api/map-record?**', async (route) => {
+		await answerHeld;
+		await route.fallback();
+	});
+	const livePeriod = new URLSearchParams(recordMapPeriod);
+	livePeriod.set('frameMode', 'live');
+	await page.goto(`/map?${livePeriod}`);
+	await openMapControls(page);
+	const stage = page.getByTestId('map-progressive');
+	const canvas = await stage.locator('canvas.maplibregl-canvas').elementHandle();
+	const surface = stage.locator('[data-slot="map-surface"]');
+	const initialBounds = await surface.boundingBox();
+	const camera = () =>
+		stage.locator('[data-map-runtime]').evaluate((element) => {
+			const read = Reflect.get(element, Symbol.for('transit.map.renderReceipt'));
+			const { center, pitch } = read();
+			return { center, pitch };
+		});
+	const initialCamera = await camera();
+	const pageLoads: string[] = [];
+	page.on('request', (request) => {
+		if (new URL(request.url()).pathname === '/map/__data.json') pageLoads.push(request.url());
+	});
+
+	const view = page.getByRole('radiogroup', { name: 'View', exact: true });
+	try {
+		await view.getByRole('radio', { name: 'Record', exact: true }).click();
+		await expect(page).toHaveURL(/mapLayer=stops/);
+		await openMapInView(page);
+		await expect(page.locator('[data-slot="record-pending-words"]:visible')).toBeVisible();
+		await expect(stage.getByTestId('map-progressive-poster')).toHaveAttribute(
+			'data-visible',
+			'false',
+		);
+		expect(await canvas?.evaluate((element) => element.isConnected)).toBe(true);
+		expect(await surface.boundingBox()).toEqual(initialBounds);
+		expect(await camera()).toEqual(initialCamera);
+	} finally {
+		releaseAnswer();
+	}
+
+	await expect(page.locator('[data-slot="record-pending-words"]:visible')).toHaveCount(0);
+	await openMapControls(page);
+	await view.getByRole('radio', { name: 'Live now', exact: true }).click();
+	await expect(page).toHaveURL(/frameMode=live/);
+	await expect(page).toHaveTitle(/^Live map\b/u);
+	await page.goBack();
+	await expect(page).toHaveURL(/mapLayer=stops/);
+	await expect(page).toHaveTitle(/^Record map\b/u);
+	await expect(stage).toHaveAttribute('data-map-attempt', '1');
+	expect(await canvas?.evaluate((element) => element.isConnected)).toBe(true);
+	expect(await camera()).toEqual(initialCamera);
+	expect(pageLoads).toEqual([]);
+});
 
 for (const locale of ['en', 'fr'] as const) {
 	const fr = locale === 'fr';
