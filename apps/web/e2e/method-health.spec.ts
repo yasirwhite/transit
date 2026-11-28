@@ -9,6 +9,64 @@ test.beforeEach(({ browserName }, info) => {
 	test.skip(browserName !== 'chromium' || info.project.name !== 'desktop');
 });
 
+test('How we measure remembers the shared section choice before hydration and after reload', async ({
+	page,
+}) => {
+	const path = '/metrics?provider=stm';
+	await page.goto(path);
+	await expect(page.locator('html[data-hydrated]')).toBeAttached();
+	const main = page.getByRole('main');
+	const collapse = main.getByRole('button', { name: 'Collapse all' });
+	const expand = main.getByRole('button', { name: 'Expand all' });
+	const note = main.locator('#fixture_delay-notes button');
+	await note.click();
+	await collapse.click();
+	await expect(note).toHaveAttribute('aria-expanded', 'true');
+	await expand.click();
+	await expect(note).toHaveAttribute('aria-expanded', 'true');
+	await collapse.click();
+	expect(await page.evaluate(() => localStorage.getItem('sections-choice'))).toBe('collapsed');
+
+	await page.goto('/metrics/archive?provider=stm');
+	await expect(page.getByTestId('sections-toggle').filter({ visible: true })).toHaveAccessibleName(
+		'Expand all',
+	);
+
+	async function checkFirstPaint(choice: 'collapsed' | 'expanded', id: string) {
+		const scripts = '**/_app/immutable/**/*.js';
+		let release = () => {};
+		const held = new Promise<void>((resolve) => (release = resolve));
+		await page.route(scripts, (route) => held.then(() => route.fallback()));
+		const section = main.locator(`[data-method-disclosure="${id}"]`);
+		const content = section.locator(':scope > [data-slot="collapsible-content"]');
+		const opacity = choice === 'expanded' ? '1' : '0';
+		try {
+			if (choice === 'collapsed') await page.goto(path, { waitUntil: 'commit' });
+			else await page.reload({ waitUntil: 'commit' });
+			await expect(page.locator('html')).toHaveAttribute('data-sections-choice', choice);
+			await expect(page.locator('html[data-hydrated]')).toHaveCount(0);
+			await expect(content).toHaveCSS('opacity', opacity);
+			const height = await content.evaluate((element) => element.getBoundingClientRect().height);
+			expect(height > 0).toBe(choice === 'expanded');
+		} finally {
+			release();
+			await page.unroute(scripts);
+		}
+		await expect(page.locator('html[data-hydrated]')).toBeAttached();
+		await expect(section.getByRole('button').first()).toHaveAttribute(
+			'aria-expanded',
+			String(choice === 'expanded'),
+		);
+		await expect(content).toHaveCSS('opacity', opacity);
+		await expect(note).toHaveAttribute('aria-expanded', 'false');
+	}
+
+	await checkFirstPaint('collapsed', 'family-on_time');
+	await expand.click();
+	expect(await page.evaluate(() => localStorage.getItem('sections-choice'))).toBe('expanded');
+	await checkFirstPaint('expanded', 'ranking-range');
+});
+
 for (const locale of ['en', 'fr'] as const) {
 	const fr = locale === 'fr';
 	test(`How we measure contents stays in place while the catalogue loads in ${locale}`, async ({
@@ -26,7 +84,7 @@ for (const locale of ['en', 'fr'] as const) {
 			await page.goto(fr ? '/fr/metrics?provider=octranspo' : '/metrics?provider=stm', {
 				waitUntil: 'commit',
 			});
-			const rail = page.locator('[data-slot="detail-shell-left"]');
+			const rail = page.locator('.method-contents');
 			const more = rail.getByRole('link', { name: methodCopy[locale].more });
 			const ranking = rail.getByRole('link', { name: methodCopy[locale].range.title });
 			const archive = rail.getByRole('link', { name: methodCopy[locale].archive });
@@ -38,6 +96,8 @@ for (const locale of ['en', 'fr'] as const) {
 			await page.evaluate(() => document.fonts.ready);
 			await expect(more).toHaveCount(0);
 			const before = await positions();
+			// The held result must land after the client is listening for streamed data.
+			await page.locator('html[data-hydrated]').waitFor({ state: 'attached' });
 			expect((await hold('release')).ok()).toBe(true);
 			await expect(more).toBeVisible();
 			const after = await positions();
@@ -48,7 +108,7 @@ for (const locale of ['en', 'fr'] as const) {
 		}
 	});
 
-	test(`How we measure disclosure defaults in ${locale}`, async ({ page }) => {
+	test(`How we measure opens the article families by default in ${locale}`, async ({ page }) => {
 		await page.addInitScript(() => localStorage.removeItem('sections-choice'));
 		await page.goto(fr ? '/fr/metrics' : '/metrics');
 		await expect(page.locator('html')).toHaveAttribute('data-hydrated', '');
@@ -60,19 +120,22 @@ for (const locale of ['en', 'fr'] as const) {
 		const collapse = main.getByRole('button', { name: fr ? 'Tout replier' : 'Collapse all' });
 		const expand = main.getByRole('button', { name: fr ? 'Tout déplier' : 'Expand all' });
 		await expect(main).not.toContainText(fr ? 'méthode v' : 'method v');
-		await expect(open).toHaveCount(1);
-		await expect(open).toHaveAttribute('data-method-disclosure', 'on_time');
+		await expect(open).toHaveCount((await cards.count()) - 2);
+		for (const id of ['ranking-range', 'about-transit']) {
+			await expect(main.locator(`[data-method-disclosure="${id}"]`)).toHaveAttribute(
+				'data-state',
+				'closed',
+			);
+		}
+		await expect(main.locator('#on_time')).toHaveRole('heading');
+		await expect(main.locator('#family-on_time')).toHaveRole('heading');
 		await expect(
-			main
-				.locator('.method-heading-row')
-				.getByRole('button', { name: fr ? 'Tout replier' : 'Collapse all' }),
-		).toBeVisible();
-		await expect(
-			main.locator('[data-method-disclosure="fixture_delay"] [data-slot="section-summary"]'),
+			main.locator('[data-slot="record-card"], [data-slot="detail-shell-left"]'),
 		).toHaveCount(0);
-		await open.getByRole('button').first().press('Enter');
+		await expect(main.locator('#more-methods')).toBeVisible();
+		await collapse.click();
 		await expect(expand).toBeVisible();
-		const more = main.locator('[data-slot="page-section"]:has(#more-methods)');
+		const more = main.locator('.method-section:has(#more-methods)');
 		await expect(more).toHaveCount(1);
 		await expect(more).toHaveCSS('border-top-width', '1px');
 		await expand.click();
@@ -82,7 +145,7 @@ for (const locale of ['en', 'fr'] as const) {
 		await expect(expand).toBeVisible();
 		await expect(
 			main
-				.getByRole('article', {
+				.getByRole('region', {
 					name: fr ? 'Ce que ce bilan n’est pas' : 'What this record is not',
 				})
 				.getByRole('list'),
@@ -96,8 +159,8 @@ for (const locale of ['en', 'fr'] as const) {
 		// The measures are drawn on the server, and hydration puts their drawn text back: replace
 		// the title only once the page's scripts have taken over.
 		await page.locator('html[data-hydrated]').waitFor({ state: 'attached' });
-		const card = page.locator('[data-method-disclosure="fixture_delay"]');
-		const title = card.locator('.method-disclosure-trigger > span').first();
+		const card = page.locator('[data-method-disclosure="family-on_time"]');
+		const title = card.locator('.method-section-trigger > span').first();
 		await title.evaluate(
 			(node, text) => {
 				node.textContent = text;
@@ -106,7 +169,7 @@ for (const locale of ['en', 'fr'] as const) {
 				? 'Trajets effectués, annulés et manquants à chaque arrêt prévu'
 				: 'Trips that ran, were cancelled or went missing at each scheduled stop',
 		);
-		const chevron = card.locator('.method-disclosure-trigger svg').first();
+		const chevron = card.locator('.method-section-trigger svg').first();
 		const titleBox = await title.boundingBox();
 		const chevronBox = await chevron.boundingBox();
 		expect(titleBox).not.toBeNull();
@@ -122,23 +185,24 @@ for (const locale of ['en', 'fr'] as const) {
 		const contents = fr ? 'Sur cette page' : 'On this page';
 		const path = fr ? '/fr/metrics' : '/metrics';
 		const main = page.getByRole('main');
-		const desktopToc = main.locator('[data-slot="detail-shell-left"]');
+		const desktopToc = main.locator('.method-contents');
 		const phoneToc = page.getByTestId('toc-pill');
 		for (const width of [390, 1440]) {
 			await page.setViewportSize({ width, height: 900 });
 			await page.goto(`${path}?provider=stm&frameMode=record`);
 			await expect(page.locator('html')).toHaveAttribute('data-hydrated', '');
 			await expect(main.locator('#on_time')).toBeVisible();
-			const headings = await main.locator('.method-content h2').evaluateAll((nodes) =>
-				nodes.map((node) => {
-					const heading = node.cloneNode(true) as HTMLElement;
-					heading.querySelector('[data-slot="heading-permalink"]')?.remove();
-					return heading.textContent.trim();
-				}),
-			);
+			const headings = [
+				methodCopy[locale].heading,
+				methodCopy[locale].more,
+				methodCopy[locale].range.title,
+				states,
+				methodCopy[locale].limitsTitle,
+				methodCopy[locale].about.title,
+			];
 			if (width === 390) {
-				await expect(desktopToc).toBeHidden();
-				const trigger = phoneToc.getByRole('button', { name: contents });
+				await expect(desktopToc.getByRole('navigation')).toBeHidden();
+				const trigger = phoneToc.getByRole('button', { name: new RegExp(contents) });
 				await trigger.press('Enter');
 				const sheet = phoneToc.getByRole('navigation');
 				await expect(sheet).toBeVisible();
@@ -156,7 +220,7 @@ for (const locale of ['en', 'fr'] as const) {
 				await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
 				const title = await main.getByRole('heading', { level: 1 }).boundingBox();
 				const rail = await desktopToc.locator('.method-contents-title').boundingBox();
-				expect(rail!.y).toBeCloseTo(title!.y, 0);
+				expect(rail!.y).toBeGreaterThan(title!.y + title!.height);
 				await expect(
 					desktopToc.getByRole('link', { name: /jusqu’en novembre 2026|until November 2026/u }),
 				).toBeVisible();
@@ -183,6 +247,13 @@ for (const locale of ['en', 'fr'] as const) {
 			await permalink.blur();
 			await doubleText(page);
 			expect(await textDefects(page, '.method-content'), `200% text at ${width}px`).toEqual([]);
+			await expect
+				.poll(() =>
+					page.evaluate(
+						() => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+					),
+				)
+				.toBeLessThanOrEqual(0);
 		}
 		for (const width of [1280, 1920]) {
 			await page.setViewportSize({ width, height: 900 });
@@ -197,9 +268,7 @@ for (const locale of ['en', 'fr'] as const) {
 		await main.getByRole('button', { name: fr ? 'Tout replier' : 'Collapse all' }).click();
 		await page.emulateMedia({ media: 'print' });
 		await expect(desktopToc.getByRole('navigation')).toBeHidden();
-		await expect(
-			main.locator('[data-method-disclosure="on_time"] [data-slot="collapsible-content"]').first(),
-		).toBeVisible();
+		await expect(main.locator('#on_time')).toBeVisible();
 		await expect(main.getByRole('heading', { level: 1 })).toHaveCount(1);
 	});
 	test(`Download keeps the CSV column names findable in ${locale}`, async ({ page }) => {
@@ -284,42 +353,45 @@ for (const width of [390, 1024, 1440]) {
 			await page.setViewportSize({ width, height: 900 });
 			await page.goto(`${path}/metrics?${dates}#fixture_delay`);
 			const main = page.getByRole('main');
-			// The measures are drawn on the server; opening the fragment's measure and the clicks
-			// below need the page's scripts, which a busy runner can take more than 5 s to start.
-			await expect(main.locator('[data-method-disclosure="fixture_delay"]')).toBeAttached();
+			// The measure heading is drawn on the server. Wait for navigation and action handlers.
+			await expect(main.locator('#fixture_delay')).toBeAttached();
 			await page.locator('html[data-hydrated]').waitFor({ state: 'attached' });
 			await expect(main.getByRole('heading', { level: 1 })).toHaveAccessibleName(
 				fr ? 'Comment on mesure' : 'How we measure',
 			);
-			const heading = await main.getByRole('heading', { level: 1 }).boundingBox();
-			const lede = main.locator('[data-slot="article-header"] .header__subtitle');
+			const lede = main.locator('.method-lede');
 			const body = main.locator('.method-content p').filter({ hasText: methodCopy[locale].files });
 			await expect(lede).toHaveCSS(
 				'font-size',
 				await body.evaluate((node) => getComputedStyle(node).fontSize),
 			);
-			const intro = await lede.boundingBox();
-			expect(intro!.x).toBeCloseTo(heading!.x);
+			const prose = (await lede.boundingBox())!;
+			const viewport = await page.evaluate(() => document.documentElement.clientWidth);
+			expect(Math.abs(prose.x + (prose.width - viewport) / 2)).toBeLessThanOrEqual(2);
+			if (width === 1440) {
+				expect(prose.width).toBeGreaterThanOrEqual(680);
+				expect(prose.width).toBeLessThanOrEqual(688);
+			}
 			const header = main.locator('.method-header');
+			await expect(header.locator('time')).toHaveCount(0);
 			await expect(header).toHaveCSS('border-bottom-width', '1px');
-			const boundary = await header.boundingBox();
-			const column = await main.locator('.method-content').boundingBox();
-			expect(boundary!.x).toBeCloseTo(column!.x, 0);
-			expect(boundary!.width).toBeCloseTo(column!.width, 0);
-			const statesGroup = main.locator('[data-slot="page-section"]:has(#reading-states)');
+			await expect(header).toHaveCSS('border-bottom-style', 'solid');
+			await expect(header).toHaveCSS('--page-boundary-color', 'transparent');
+			const statesGroup = main.locator('.method-section:has(#reading-states)');
 			await expect(statesGroup).toHaveCSS('border-top-width', '1px');
-			const disclosureStyles = await main
-				.locator('.method-disclosure-heading')
-				.evaluateAll((headings) =>
-					headings.map((item) => {
-						const { fontSize, fontWeight } = getComputedStyle(item);
-						return [fontSize, fontWeight];
-					}),
-				);
-			expect(new Set(disclosureStyles.map((style) => style.join(' '))).size).toBe(1);
-			const measure = main.locator('[data-method-disclosure="fixture_delay"]');
-			await expect(measure.getByRole('button').first()).toHaveAttribute('aria-expanded', 'true');
-			await expect(measure).toContainText(fr ? 'tranches de 15 s' : '15-s steps');
+			await expect(statesGroup).toHaveCSS('border-top-style', 'solid');
+			await expect(main.locator('.method-content .hand-drawn-line')).toHaveCount(0);
+			await expect(statesGroup).toHaveCSS(
+				'border-top-color',
+				await header.evaluate((element) => getComputedStyle(element).borderBottomColor),
+			);
+			const measure = main.locator('#fixture_delay').locator('..');
+			const measureHeading = measure.getByRole('heading', { level: 3 });
+			await expect(measureHeading).toBeInViewport();
+			await expect(measureHeading.getByRole('link')).toHaveAttribute('href', '#fixture_delay');
+			await expect(main.locator('#fixture_delay-notes').locator('..')).toContainText(
+				fr ? 'tranches de 15 s' : '15-s steps',
+			);
 			await expect(measure).not.toContainText(/\bv2\b/u);
 			await expect(main).not.toContainText(
 				fr
@@ -329,7 +401,7 @@ for (const width of [390, 1024, 1440]) {
 			await expect(measure.locator('time')).toHaveText(
 				fr ? '10 novembre 2026' : '10 November 2026',
 			);
-			const notesTrigger = measure.getByRole('button', {
+			const notesTrigger = main.locator('#fixture_delay-notes').getByRole('button', {
 				name: fr ? 'Pour les utilisateurs de données' : 'For data users',
 			});
 			await expect(notesTrigger).toHaveAttribute('aria-expanded', 'false');
@@ -339,7 +411,7 @@ for (const width of [390, 1024, 1440]) {
 			await expect(ranking.getByRole('button').first()).toHaveAccessibleName(
 				fr ? 'L’intervalle dans un classement' : 'The range on a ranking row',
 			);
-			await expect(ranking.locator('[data-slot="section-summary"]')).toHaveCount(0);
+			await expect(ranking.getByRole('heading', { level: 2 })).toBeVisible();
 			const disclosures = main.locator('[data-method-bulk]');
 			for (const card of await disclosures.all()) {
 				const trigger = card.getByRole('button').first();
