@@ -5,19 +5,19 @@ import type {
 	MapMouseEvent,
 } from 'maplibre-gl';
 import {
+	RECORD_CORRIDOR_BLEND_ZOOM,
+	RECORD_DETAIL_MIN_ZOOM,
+	RECORD_UNDERLAY_MIN_ZOOM,
 	recordCorridorWidths,
 	recordStopRadii,
 	recordUnmeasuredLine,
 	type RecordFeatures,
 	type RecordUnderlay,
 } from './recordMap';
-import {
-	RECORD_EXTRUSION_CAP_ID,
-	RECORD_EXTRUSION_ID,
-	type RecordExtrusions,
-} from './recordExtrusions';
+import { pickCorridorMesh } from './corridorMeshLayer';
 
 const sourceId = 'record-map';
+export const RECORD_CORRIDOR_DETAIL_SOURCE = 'record-map-corridor-detail';
 const underlaySourceId = 'record-map-underlay';
 const underlayLineId = 'record-map-underlay-lines';
 const underlayPointId = 'record-map-underlay-points';
@@ -31,13 +31,9 @@ const segmentIds = [
 	'record-map-no-live',
 	'record-map-measured',
 ];
-const allIds = [
-	RECORD_EXTRUSION_ID,
-	RECORD_EXTRUSION_CAP_ID,
-	pointDetailId,
-	pointsId,
-	...segmentIds,
-];
+const allIds = [pointDetailId, pointsId, ...segmentIds];
+const detailSegmentIds = segmentIds.map((id) => `${id}-detail`);
+export const RECORD_CORRIDOR_DETAIL_LAYER = 'record-map-measured-detail';
 const recordOrder: ExpressionSpecification = [
 	'+',
 	['*', ['get', 'state'], 5],
@@ -45,6 +41,15 @@ const recordOrder: ExpressionSpecification = [
 ];
 
 const measured: ExpressionSpecification = ['==', ['get', 'state'], 3];
+const corridorOpacity: ExpressionSpecification = [
+	'interpolate',
+	['linear'],
+	['zoom'],
+	RECORD_CORRIDOR_BLEND_ZOOM,
+	0,
+	RECORD_DETAIL_MIN_ZOOM,
+	1,
+];
 
 function rampSize(
 	[first, second, third, fourth, fifth]: readonly [number, number, number, number, number],
@@ -87,21 +92,130 @@ export function attachRecordMap(
 		network,
 		waits,
 		outline,
-		extrusions,
-		capColour,
+		corridorOverview,
 		underlay,
 		underlayColour,
 	}: {
 		network: boolean;
 		waits: boolean;
 		outline: string;
-		extrusions?: RecordExtrusions;
-		capColour: string;
+		corridorOverview?: boolean;
 		/** The rest of a capped overview, drawn thin and neutral under the coloured worst. */
 		underlay?: RecordUnderlay;
 		underlayColour?: string;
 	},
 ) {
+	const overview = corridorOverview
+		? { ...features, features: features.features.filter(({ properties }) => properties.overview) }
+		: features;
+	function drawLineLayers(source: string, detail = false) {
+		const suffix = detail ? '-detail' : '';
+		const before = detail ? segmentIds[0] : undefined;
+		for (const [state, id] of segmentIds.entries()) {
+			const dash = recordUnmeasuredLine.dashes[state];
+			const layer: LineLayerSpecification = {
+				id: id + suffix,
+				type: 'line',
+				source,
+				...(detail ? { minzoom: RECORD_CORRIDOR_BLEND_ZOOM } : {}),
+				filter: ['all', ['==', ['geometry-type'], 'LineString'], ['==', ['get', 'state'], state]],
+				layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': recordOrder },
+				paint: {
+					'line-color': ['get', 'colour'],
+					...(detail ? { 'line-opacity': corridorOpacity } : {}),
+					'line-width': dash
+						? ['interpolate', ['linear'], ['zoom'], 10, 2.5, 16, recordUnmeasuredLine.width]
+						: corridorWidth(network),
+					'line-offset': network
+						? ['interpolate', ['linear'], ['zoom'], 12, 0, 15, 3, 16, 5]
+						: ['get', 'offset'],
+					...(dash ? { 'line-dasharray': [...dash] } : {}),
+				},
+			};
+			if (!dash) {
+				map.addLayer(
+					{
+						...layer,
+						id: outlineId + suffix,
+						paint: {
+							...layer.paint,
+							'line-color': outline,
+							'line-width': corridorWidth(network, 2),
+						},
+					},
+					before,
+				);
+			}
+			map.addLayer(layer, before);
+		}
+		map.addLayer(
+			{
+				id: approximateId + suffix,
+				type: 'line',
+				source,
+				...(detail ? { minzoom: RECORD_CORRIDOR_BLEND_ZOOM } : {}),
+				filter: ['==', ['get', 'approximate'], true],
+				paint: {
+					'line-color': outline,
+					...(detail ? { 'line-opacity': corridorOpacity } : {}),
+					'line-width': 1.5,
+					'line-offset': network
+						? ['interpolate', ['linear'], ['zoom'], 12, 5, 15, 8, 16, 10]
+						: ['+', ['get', 'offset'], 5],
+					'line-dasharray': [1, 3],
+				},
+			},
+			before,
+		);
+	}
+	function drawCorridorDetail() {
+		if (
+			!corridorOverview ||
+			!map.getSource(sourceId) ||
+			!map.isSourceLoaded(sourceId) ||
+			map.getSource(RECORD_CORRIDOR_DETAIL_SOURCE)
+		)
+			return;
+		// The small overview has had a frame. Add the rest once and keep both sources across zooms.
+		map.addSource(RECORD_CORRIDOR_DETAIL_SOURCE, {
+			type: 'geojson',
+			data: {
+				...features,
+				features: features.features.filter(({ properties }) => !properties.overview),
+			},
+		});
+		if (underlayColour) {
+			map.addLayer(
+				{
+					id: underlayLineId,
+					type: 'line',
+					source: RECORD_CORRIDOR_DETAIL_SOURCE,
+					minzoom: RECORD_UNDERLAY_MIN_ZOOM - 0.25,
+					maxzoom: RECORD_DETAIL_MIN_ZOOM,
+					layout: { 'line-cap': 'round', 'line-join': 'round' },
+					paint: {
+						'line-color': underlayColour,
+						'line-width': 0.75,
+						'line-opacity': [
+							'interpolate',
+							['linear'],
+							['zoom'],
+							RECORD_UNDERLAY_MIN_ZOOM - 0.25,
+							0,
+							RECORD_UNDERLAY_MIN_ZOOM,
+							0.55,
+							RECORD_CORRIDOR_BLEND_ZOOM,
+							0.55,
+							RECORD_DETAIL_MIN_ZOOM,
+							0,
+						],
+					},
+				},
+				segmentIds[0],
+			);
+		}
+		drawLineLayers(RECORD_CORRIDOR_DETAIL_SOURCE, true);
+	}
 	function draw() {
 		if (map.getSource(sourceId)) return;
 		if (underlay?.features.length && underlayColour && !map.getSource(underlaySourceId)) {
@@ -122,49 +236,8 @@ export function attachRecordMap(
 				paint: { 'circle-color': underlayColour, 'circle-radius': 1.25, 'circle-opacity': 0.55 },
 			});
 		}
-		map.addSource(sourceId, { type: 'geojson', data: features });
-		for (const [state, id] of segmentIds.entries()) {
-			const dash = recordUnmeasuredLine.dashes[state];
-			const layer: LineLayerSpecification = {
-				id,
-				type: 'line',
-				source: sourceId,
-				filter: ['all', ['==', ['geometry-type'], 'LineString'], ['==', ['get', 'state'], state]],
-				layout: { 'line-cap': 'round', 'line-join': 'round', 'line-sort-key': recordOrder },
-				paint: {
-					'line-color': ['get', 'colour'],
-					'line-width': dash
-						? ['interpolate', ['linear'], ['zoom'], 10, 2.5, 16, recordUnmeasuredLine.width]
-						: corridorWidth(network),
-					'line-offset': network
-						? ['interpolate', ['linear'], ['zoom'], 12, 0, 15, 3, 16, 5]
-						: ['get', 'offset'],
-					...(dash ? { 'line-dasharray': [...dash] } : {}),
-				},
-			};
-			if (!dash) {
-				map.addLayer({
-					...layer,
-					id: outlineId,
-					paint: { ...layer.paint, 'line-color': outline, 'line-width': corridorWidth(network, 2) },
-				});
-			}
-			map.addLayer(layer);
-		}
-		map.addLayer({
-			id: approximateId,
-			type: 'line',
-			source: sourceId,
-			filter: ['==', ['get', 'approximate'], true],
-			paint: {
-				'line-color': outline,
-				'line-width': 1.5,
-				'line-offset': network
-					? ['interpolate', ['linear'], ['zoom'], 12, 5, 15, 8, 16, 10]
-					: ['+', ['get', 'offset'], 5],
-				'line-dasharray': [1, 3],
-			},
-		});
+		map.addSource(sourceId, { type: 'geojson', data: overview });
+		drawLineLayers(sourceId);
 		map.addLayer({
 			id: pointsId,
 			type: 'circle',
@@ -218,37 +291,20 @@ export function attachRecordMap(
 				'circle-radius': ['interpolate', ['linear'], ['zoom'], 9, 1.5, 15, 2.25],
 			},
 		});
-		if (extrusions?.features.length) {
-			map.addSource(RECORD_EXTRUSION_ID, { type: 'geojson', data: extrusions });
-			map.addLayer({
-				id: RECORD_EXTRUSION_ID,
-				type: 'fill-extrusion',
-				source: RECORD_EXTRUSION_ID,
-				paint: {
-					'fill-extrusion-color': ['get', 'colour'],
-					'fill-extrusion-height': ['get', 'bodyHeight'],
-					'fill-extrusion-vertical-gradient': false,
-				},
-			});
-			map.addLayer({
-				id: RECORD_EXTRUSION_CAP_ID,
-				type: 'fill-extrusion',
-				source: RECORD_EXTRUSION_ID,
-				filter: ['==', ['get', 'capped'], true],
-				paint: {
-					'fill-extrusion-color': capColour,
-					'fill-extrusion-base': ['get', 'bodyHeight'],
-					'fill-extrusion-height': ['get', 'height'],
-					'fill-extrusion-vertical-gradient': false,
-				},
-			});
-		}
 	}
 	function pick(event: MapMouseEvent) {
-		const layers = allIds.filter((id) => map.getLayer(id));
+		const raised = pickCorridorMesh(map, event.point);
+		if (raised !== undefined) {
+			onpick(raised);
+			return;
+		}
+		const candidates =
+			map.getZoom() > RECORD_CORRIDOR_BLEND_ZOOM ? [...allIds, ...detailSegmentIds] : allIds;
+		const layers = candidates.filter((id) => map.getLayer(id));
 		if (!layers.length) return;
 		const { x, y } = event.point;
-		const exact = network ? map.queryRenderedFeatures(event.point, { layers })[0] : undefined;
+		const options = { layers };
+		const exact = network ? map.queryRenderedFeatures(event.point, options)[0] : undefined;
 		const hit =
 			exact ??
 			map.queryRenderedFeatures(
@@ -256,7 +312,7 @@ export function attachRecordMap(
 					[x - 5, y - 5],
 					[x + 5, y + 5],
 				],
-				{ layers },
+				options,
 			)[0];
 		const id = hit?.properties?.id;
 		if (typeof id === 'string') onpick(id);
@@ -264,17 +320,25 @@ export function attachRecordMap(
 	if (map.isStyleLoaded()) draw();
 	map.on('style.load', draw);
 	map.on('idle', draw);
+	if (corridorOverview) map.on('idle', drawCorridorDetail);
 	map.on('click', pick);
 	return () => {
 		map.off('style.load', draw);
 		map.off('idle', draw);
+		map.off('idle', drawCorridorDetail);
 		map.off('click', pick);
-		for (const id of allIds) if (map.getLayer(id)) map.removeLayer(id);
-		if (map.getLayer(outlineId)) map.removeLayer(outlineId);
-		if (map.getLayer(approximateId)) map.removeLayer(approximateId);
-		if (map.getSource(RECORD_EXTRUSION_ID)) map.removeSource(RECORD_EXTRUSION_ID);
-		if (map.getSource(sourceId)) map.removeSource(sourceId);
-		for (const id of [underlayLineId, underlayPointId]) if (map.getLayer(id)) map.removeLayer(id);
-		if (map.getSource(underlaySourceId)) map.removeSource(underlaySourceId);
+		for (const id of [
+			...allIds,
+			...detailSegmentIds,
+			outlineId,
+			approximateId,
+			`${outlineId}-detail`,
+			`${approximateId}-detail`,
+			underlayLineId,
+			underlayPointId,
+		])
+			if (map.getLayer(id)) map.removeLayer(id);
+		for (const id of [sourceId, RECORD_CORRIDOR_DETAIL_SOURCE, underlaySourceId])
+			if (map.getSource(id)) map.removeSource(id);
 	};
 }

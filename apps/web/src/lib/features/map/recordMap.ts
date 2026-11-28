@@ -4,11 +4,13 @@ import type { Locale } from '#lib/i18n/index.ts';
 import { choose, lowCoverageLabel, tally } from '#lib/features/record/recordText.ts';
 import { GOOD_TO_BAD_LEVELS, goodToBadStep } from '#lib/components/dataviz/goodToBadScale.ts';
 import { stopDisplayName } from '#lib/site/transitDisplay.ts';
+import { recordNoticeDates } from '#lib/site/presenter.ts';
 import { corridorPath, type CorridorIndex } from './corridorMap';
 import type { RecordLayerAnswer, RecordLayerState } from './recordLayerAnswer';
 import type { RecordMapLayer } from '#lib/site/mapFrame.ts';
 export type { RecordMapLayer } from '#lib/site/mapFrame.ts';
 export const RECORD_DETAIL_MIN_ZOOM = 13;
+export const RECORD_CORRIDOR_BLEND_ZOOM = RECORD_DETAIL_MIN_ZOOM - 0.5;
 export const RECORD_OVERVIEW_LIMIT = 300;
 /** The neutral rest of a capped overview costs seconds to draw at network zoom: closer only. */
 export const RECORD_UNDERLAY_MIN_ZOOM = 11;
@@ -22,6 +24,7 @@ export interface RecordMark {
 	fromName?: string;
 	fromStop?: string;
 	toName?: string;
+	toStop?: string;
 	stop?: string;
 	line?: string;
 	direction?: number | null;
@@ -50,6 +53,7 @@ export type RecordFeatures = {
 			step: number | null;
 			offset: number;
 			approximate?: boolean;
+			overview?: boolean;
 		};
 	}[];
 };
@@ -94,6 +98,51 @@ export function recordMapSampleText(
 		: choose(locale, 'observed runs', 'parcours observés');
 	const reading = `${count} ${unit}`;
 	return state === 0 ? `${lowCoverageLabel[locale]} · ${reading}` : reading;
+}
+
+export function recordMapGapNotes(evidence: MapRecordAnswer['evidence'], locale: Locale): string[] {
+	const ranges: { from: string; to: string; reason: string | undefined }[] = [];
+	for (const day of [...new Set(evidence.days_not_measured)].sort()) {
+		const reason = evidence.days_not_measured_reasons?.[day];
+		const previous = ranges.at(-1);
+		if (
+			previous &&
+			previous.reason === reason &&
+			Date.parse(day) - Date.parse(previous.to) === 86_400_000
+		)
+			previous.to = day;
+		else ranges.push({ from: day, to: day, reason });
+	}
+	return ranges.map(({ from, to, reason }) => {
+		const dates = recordNoticeDates({ from, to }, locale, true);
+		const when = `${from === to ? 'pour le' : 'pour la période'} ${dates}`;
+		switch (reason) {
+			case 'no_schedule_edition':
+				return choose(
+					locale,
+					`Transit has no archived timetable for ${dates}.`,
+					`Transit n’a pas d’horaire archivé ${when}.`,
+				);
+			case 'schedule_archive_unreadable':
+				return choose(
+					locale,
+					`Transit couldn’t read its archived timetable for ${dates}.`,
+					`Transit n’a pas pu lire son horaire archivé ${when}.`,
+				);
+			case 'no_raw_captures':
+				return choose(
+					locale,
+					`Transit has no saved live readings for ${dates}.`,
+					`Transit n’a aucun relevé en direct archivé ${when}.`,
+				);
+			default:
+				return choose(
+					locale,
+					`Transit couldn’t verify readings for ${dates}.`,
+					`Transit n’a pas pu vérifier les relevés ${when}.`,
+				);
+		}
+	});
 }
 
 const pairId = (dir: number | null, from: string, to: string) => JSON.stringify([dir, from, to]);
@@ -253,7 +302,7 @@ function shapeSection(path: unknown, from: Coordinate, to: Coordinate): Coordina
 	const last = nearest(to);
 	// GTFS shapes travel in trip order. A mismatched or looped shape can fall back to a chord.
 	if (first.index + first.offset >= last.index + last.offset) return undefined;
-	return [from, first.point, ...points.slice(first.index + 1, last.index + 1), last.point, to];
+	return [first.point, ...points.slice(first.index + 1, last.index + 1), last.point];
 }
 
 type Reading = Pick<RecordMark, 'state' | 'sample' | 'value' | 'lines'>;
@@ -299,6 +348,7 @@ export function recordCorridors(
 	direction: string,
 	scheduleOnly: boolean,
 	paths?: CorridorIndex | null,
+	line?: string,
 ): RecordMark[] {
 	const rows = readings(answer);
 	const byId = new Map(
@@ -314,17 +364,19 @@ export function recordCorridors(
 		const to = byId.get(toId);
 		if (!from || !to || fromId === toId || pairs.has(id)) return;
 		const reading = rows.get(id);
+		const lines = line ? [line] : reading?.lines;
 		const section =
-			dir === null
-				? corridorPath(paths, fromId, toId, reading?.lines, direction)
-				: shapeSection(variant?.shape?.coordinates, location(from), location(to));
+			corridorPath(paths, fromId, toId, lines, dir == null ? direction : String(dir)) ??
+			shapeSection(variant?.shape?.coordinates, location(from), location(to));
 		pairs.set(id, {
 			id,
 			name: `${from.name} → ${to.name}`,
 			fromName: from.name,
 			fromStop: from.id,
 			toName: to.name,
+			toStop: to.id,
 			direction: dir,
+			...(line ? { line, lines } : {}),
 			...(!section ? { approximate: true } : {}),
 			geometry: {
 				type: 'LineString',
@@ -353,6 +405,7 @@ export function recordFeatures(
 	colours: readonly string[],
 	stops: boolean,
 	mutedInk: string,
+	overview?: ReadonlySet<string>,
 ): RecordFeatures {
 	return {
 		type: 'FeatureCollection',
@@ -365,6 +418,7 @@ export function recordFeatures(
 					id,
 					state,
 					...(approximate ? { approximate: true } : {}),
+					...(overview ? { overview: overview.has(id) } : {}),
 					step,
 					colour: step === null ? mutedInk : colours[step]!,
 					offset: direction == null ? 0 : 3,
