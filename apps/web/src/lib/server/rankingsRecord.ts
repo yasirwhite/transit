@@ -91,13 +91,18 @@ export async function loadRankingsRecord(
 	const include = readingFilter(only);
 	const selection = rankingSelection(path, url.searchParams);
 	const { providerId: city, provider } = await parent();
-	const { period } = parseAnswerFrameState(url.searchParams, frameClock(provider));
+	const { period, day_type, time_band } = parseAnswerFrameState(
+		url.searchParams,
+		frameClock(provider),
+	);
 	const notTracked = selection.kind === 'vehicle' && !canRankVehicles(provider?.inputs);
 	const scope = period &&
 		!notTracked && {
 			...period,
 			city,
 			visitorIp: request.headers.get('cf-connecting-ip'),
+			day_type,
+			time_band,
 		};
 	const ranking =
 		scope && include('answer')
@@ -147,5 +152,6 @@ export function rankingsCsv(path: RankingPath, url: URL, request: Request, local
 		request,
 		locale,
 		`rankings-${selection.kind}-${selection.measure}${selection.serviceClass ? `-${selection.serviceClass}` : ''}.csv`,
+		{ cuts: selection.kind === 'vehicle' ? 'day' : 'all' },
 	);
 }

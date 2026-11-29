@@ -7,10 +7,12 @@
 	import { providerHasAlerts } from '#lib/v1/providers.ts';
 	import type { SearchList } from '#lib/search/transitSearch.ts';
 	import { AppFrame, AnnouncementBanner, type SurfaceRailContext } from '@yesid/ui/layout';
+	import { Skeleton } from '@yesid/ui/skeleton';
 	import { announcement } from '#lib/site/announcement.ts';
 	import { clockOnFocus, frameClock } from '#lib/site/frameState.ts';
 	import type { PublicCity, PublicProvider } from '#lib/v1/schemas/providers.ts';
 	import NavPill from './NavPill.svelte';
+	import { aboutRailContext, type AboutRailContext } from './aboutRail.ts';
 	import { frameSurfaceRailContext, type RegisterFrameSurfaceRail } from './frameSurfaceRail.ts';
 	import {
 		mapControlsVisibilityContext,
@@ -32,6 +34,7 @@
 	import { provideRecordPageStamp } from '#lib/site/recordPageStampContext.ts';
 	import { recordStamp } from '#lib/site/presenter.ts';
 	import RecordPatience from '#lib/features/record/RecordPatience.svelte';
+	import RecordCard from '#lib/features/record/RecordCard.svelte';
 
 	interface AppShellProps {
 		navigation: NavigationLifecycle;
@@ -86,6 +89,74 @@
 			!providerHasAlerts(provider) &&
 			delocalizePath(url.pathname).replace(/\/$/, '') === '/alerts',
 	);
+	const usesAboutRail = $derived(!fullViewport && frame.usesAboutRail && !noAlertChoices);
+	const aboutLabel = $derived(frame.mode === 'live' ? copy.aboutLiveFigures : copy.aboutFigures);
+	let aboutCards = $state.raw<{ card: Snippet }[]>([]);
+	let aboutRailPlacement = $state<'both' | 'rail' | 'inline'>('both');
+	let mainHasPending = $state(true);
+	let shellRoot = $state<HTMLDivElement>();
+	setContext<AboutRailContext>(aboutRailContext, {
+		active: () => usesAboutRail,
+		renderInline: () => aboutRailPlacement !== 'rail',
+		register: (card) => {
+			const entry = { card };
+			aboutCards = [...aboutCards, entry];
+			return () => {
+				aboutCards = aboutCards.filter((item) => item !== entry);
+			};
+		},
+	});
+	const activeAboutCard = $derived(aboutCards.at(-1)?.card);
+	const showEvidenceRail = $derived(
+		usesAboutRail &&
+			aboutRailPlacement !== 'inline' &&
+			(Boolean(activeAboutCard) || mainHasPending),
+	);
+
+	function observePending(node: HTMLElement) {
+		const sync = () => {
+			mainHasPending = node.querySelector('[data-record-pending]') !== null;
+		};
+		sync();
+		if (typeof MutationObserver === 'undefined') return;
+		const observer = new MutationObserver(sync);
+		observer.observe(node, {
+			subtree: true,
+			childList: true,
+			attributes: true,
+			attributeFilter: ['data-record-pending'],
+		});
+		return () => observer.disconnect();
+	}
+
+	$effect(() => {
+		if (
+			!usesAboutRail ||
+			typeof window === 'undefined' ||
+			typeof window.matchMedia !== 'function'
+		) {
+			aboutRailPlacement = 'both';
+			return;
+		}
+		const media = window.matchMedia('screen and (min-width: 90rem)');
+		const frameEl = shellRoot?.querySelector<HTMLElement>('[data-slot="app-frame"]') ?? null;
+		const sync = () => {
+			const layout = frameEl?.dataset.railLayout;
+			const paired =
+				layout === 'paired' ||
+				(layout === undefined && document.documentElement.dataset.appFrameRails !== 'compact');
+			aboutRailPlacement = media.matches && paired ? 'rail' : 'inline';
+		};
+		sync();
+		media.addEventListener('change', sync);
+		const observer =
+			frameEl && typeof MutationObserver !== 'undefined' ? new MutationObserver(sync) : null;
+		observer?.observe(frameEl!, { attributes: true, attributeFilter: ['data-rail-layout'] });
+		return () => {
+			media.removeEventListener('change', sync);
+			observer?.disconnect();
+		};
+	});
 	provideRecordPageStamp(() =>
 		frame.usesFrameRecord && frame.period ? recordStamp(frame.period, locale) : undefined,
 	);
@@ -175,13 +246,21 @@
 {/snippet}
 
 {#snippet railContents(context: SurfaceRailContext)}
-	<FrameControls {context} {locale} {url} {clock} {frame} extension={controlsExtension} />
+	<FrameControls {context} {locale} {url} {clock} {frame} extension={controlsExtension}>
+		{#snippet beforeCuts()}
+			{#each surfaceControls as { rail } (rail)}
+				{@render rail(context)}
+			{/each}
+		{/snippet}
+	</FrameControls>
 	{#if context.presentation === 'desktop'}
 		{@render controlsExtension?.after?.()}
 	{/if}
-	{#each surfaceControls as { rail } (rail)}
-		{@render rail(context)}
-	{/each}
+	{#if controlsExtension}
+		{#each surfaceControls as { rail } (rail)}
+			{@render rail(context)}
+		{/each}
+	{/if}
 	{#if !fullViewport}<ScrollCue />{/if}
 {/snippet}
 
@@ -227,9 +306,31 @@
 	<div class="streaming-footer">{@render footer?.()}</div>
 {/snippet}
 
+{#snippet aboutRail()}
+	{#if activeAboutCard}
+		{@render activeAboutCard()}
+	{:else if mainHasPending}
+		<div data-slot="about-rail-placeholder">
+			<RecordCard title={aboutLabel} class="sm:px-4">
+				<div class="grid gap-3" aria-busy="true">
+					{#each [0, 1, 2, 3] as row (row)}
+						<div class="grid gap-1.5" aria-hidden="true">
+							<Skeleton class="h-4 w-24" />
+							<Skeleton class="h-4 w-full" />
+							<Skeleton class="h-4 w-2/3" />
+						</div>
+					{/each}
+				</div>
+			</RecordCard>
+		</div>
+	{/if}
+{/snippet}
+
 <div
+	bind:this={shellRoot}
 	class="app-shell-root circuit-grid bg-background text-foreground"
 	data-full-viewport={fullViewport}
+	data-about-rail={showEvidenceRail ? 'true' : undefined}
 	style:--map-source-clearance={fullViewport ? `${mapCreditHeight}px` : undefined}
 	data-slot="app-shell"
 	{@attach observedSize('clientWidth', (value) => (shellWidth = value))}
@@ -263,11 +364,20 @@
 					mobileVisible: !fullViewport,
 				}
 			: undefined}
+		evidence={showEvidenceRail
+			? {
+					rail: aboutRail,
+					label: aboutLabel,
+					openAria: copy.open,
+					closeAria: copy.close,
+					mobileVisible: false,
+				}
+			: undefined}
 	>
 		{#if fullViewport}
 			{@render main()}
 		{:else}
-			<div class="streaming-main">
+			<div class="streaming-main" {@attach observePending}>
 				<RecordPatience {locale} period={frame.period} scope={url.pathname + url.search}>
 					{@render main()}
 				</RecordPatience>
@@ -303,6 +413,120 @@
 		.app-shell-root[data-full-viewport='false']
 			:global([data-slot='app-frame']:not([data-rail-layout='compact']) > .app-frame-body) {
 			--space-page-x: var(--space-card-gap);
+		}
+	}
+	/* Below 90rem (1440px), or when compact at enlarged text, About these figures stays in flow inside main. */
+	.app-shell-root[data-about-rail='true'] :global(.app-frame-body.with-evidence) {
+		--app-frame-evidence-track: 0px;
+	}
+	.app-shell-root[data-about-rail='true']
+		:global(.app-frame-body.with-controls-rail.with-evidence) {
+		grid-template-columns: var(--app-frame-controls-track) minmax(0, 1fr);
+	}
+	.app-shell-root[data-about-rail='true']
+		:global(.app-frame-body.with-evidence:not(.with-controls-rail)) {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.app-shell-root[data-about-rail='true'] :global(.app-frame-evidence),
+	.app-shell-root[data-about-rail='true']
+		:global(.surface-rail-carrier:has(> .app-frame-evidence)) {
+		display: none;
+	}
+	/* Even before JS hydrates, never show a pulsing right-rail skeleton when main has no pending reading. */
+	.app-shell-root:not(:has(.streaming-main :global([data-record-pending])))
+		:global([data-slot='about-rail-placeholder']) {
+		display: none;
+	}
+	@media screen and (min-width: 90rem) {
+		:global(:root:not([data-app-frame-rails='compact']))
+			.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame']:not([data-rail-layout='compact']) > .app-frame-body.with-evidence
+			),
+		.app-shell-root[data-about-rail='true']
+			:global([data-slot='app-frame'][data-rail-layout='paired'] > .app-frame-body.with-evidence) {
+			--app-frame-evidence-track: minmax(
+				0,
+				calc(var(--app-frame-paired) * min(var(--size-support-rail-width), 22%))
+			);
+			padding-inline-end: calc(var(--app-frame-paired) * var(--space-page-x));
+		}
+		:global(:root:not([data-app-frame-rails='compact']))
+			.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame']:not([data-rail-layout='compact'])
+					> .app-frame-body.with-controls-rail.with-evidence
+					> .app-frame-main
+					.surface-shell:not(.surface-shell .surface-shell)
+			),
+		.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame'][data-rail-layout='paired']
+					> .app-frame-body.with-controls-rail.with-evidence
+					> .app-frame-main
+					.surface-shell:not(.surface-shell .surface-shell)
+			) {
+			padding-inline: 0;
+		}
+		:global(:root:not([data-app-frame-rails='compact']))
+			.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame']:not([data-rail-layout='compact'])
+					> .app-frame-body.with-controls-rail.with-evidence
+			),
+		.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame'][data-rail-layout='paired']
+					> .app-frame-body.with-controls-rail.with-evidence
+			) {
+			grid-template-columns: var(--app-frame-controls-track) minmax(0, 1fr) var(
+					--app-frame-evidence-track
+				);
+		}
+		:global(:root:not([data-app-frame-rails='compact']))
+			.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame']:not([data-rail-layout='compact'])
+					> .app-frame-body.with-evidence:not(.with-controls-rail)
+			),
+		.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame'][data-rail-layout='paired']
+					> .app-frame-body.with-evidence:not(.with-controls-rail)
+			) {
+			grid-template-columns: minmax(0, 1fr) var(--app-frame-evidence-track);
+		}
+		:global(:root:not([data-app-frame-rails='compact']))
+			.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame']:not([data-rail-layout='compact'])
+					.surface-rail-carrier:has(> .app-frame-evidence)
+			),
+		.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame'][data-rail-layout='paired']
+					.surface-rail-carrier:has(> .app-frame-evidence)
+			) {
+			display: var(--app-frame-rail-carrier-display, contents);
+		}
+		:global(:root:not([data-app-frame-rails='compact']))
+			.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame']:not([data-rail-layout='compact'])
+					.app-frame-evidence:not(.surface-rail--mobile)
+			),
+		.app-shell-root[data-about-rail='true']
+			:global(
+				[data-slot='app-frame'][data-rail-layout='paired']
+					.app-frame-evidence:not(.surface-rail--mobile)
+			) {
+			--reading-rail-gap: calc(var(--app-frame-paired) * 1rem);
+			--reading-rail-top: calc(var(--chrome-offset) + var(--reading-rail-gap));
+			display: var(--app-frame-rail-display, flex);
+			margin-block-start: var(--reading-rail-gap);
+			margin-block-end: calc(var(--app-frame-paired) * var(--space-section-y));
+			top: var(--reading-rail-top);
+			max-height: calc(100dvh - var(--reading-rail-top) - 1rem);
 		}
 	}
 	/* The page heading starts level with the paired controls rail, which sits 1rem below the
