@@ -308,7 +308,7 @@ test('Record sends the chosen period and reading filters for Stops and Corridors
 	await expect.poll(() => keys.map((key) => received.at(-1)?.get(key))).toEqual(filters);
 	expect(received.at(-1)?.get('from')).toBe('2026-11-18');
 	expect(received.at(-1)?.get('to')).toBe('2026-11-21');
-	await page.getByRole('radio', { name: 'Corridors' }).click();
+	await page.getByRole('radio', { name: 'Schedule delay' }).click();
 	await expect.poll(() => received.at(-1)?.get('layer')).toBe('corridors');
 	await expect.poll(() => keys.map((key) => received.at(-1)?.get(key))).toEqual(filters);
 	await page.locator('[data-map-filter-trigger]').click();
@@ -316,6 +316,11 @@ test('Record sends the chosen period and reading filters for Stops and Corridors
 	await expect(panel.getByRole('combobox', { name: 'Time of day', exact: true })).toHaveValue(
 		'custom',
 	);
+	const days = panel.getByRole('combobox', { name: 'Days', exact: true });
+	await expect(days.locator('option')).toHaveText(['All days', 'Weekdays', 'Weekends']);
+	await days.selectOption('weekend');
+	await expect(page).toHaveURL(/[?&]dayType=weekend(?:&|$)/);
+	await expect.poll(() => received.at(-1)?.get('day_type')).toBe('weekend');
 	const direction = panel.getByRole('combobox', { name: 'Direction', exact: true });
 	await expect(direction).toBeDisabled();
 	await panel.locator('[data-map-selected-lines] button').filter({ hasText: '51' }).click();
