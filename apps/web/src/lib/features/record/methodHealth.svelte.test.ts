@@ -307,9 +307,14 @@ it('describes article families and keeps the measures at their existing anchors'
 		.getElementById('family-vehicles')!
 		.closest<HTMLElement>('[data-method-disclosure]')!;
 	const more = document.getElementById('more-methods')!.closest('.method-section');
-	expect(more).toHaveAttribute('data-record-group');
-	expect(more?.previousElementSibling).toHaveAttribute('data-record-group');
-	expect(family.closest('.method-section')?.previousElementSibling).toBe(more);
+	expect(more).not.toBeNull();
+	expect(more).not.toHaveAttribute('data-record-group');
+	expect(more).not.toHaveAttribute('data-interactive');
+	expect(family.closest('.method-section')).toBe(more);
+	for (const card of document.querySelectorAll('[data-slot="card"]')) {
+		expect(card).not.toHaveAttribute('data-interactive');
+		expect(card).not.toHaveAttribute('data-record-group');
+	}
 	const trigger = within(family).getByRole('button', {
 		description: 'The on-time, early, late and delay measures, counted for one vehicle.',
 	});
@@ -332,6 +337,54 @@ it('renders an honest empty catalog', async () => {
 	expect(await screen.findByText('No measures are listed yet.')).toBeVisible();
 	expect(screen.queryByRole('link', { name: 'More measures' })).toBeNull();
 });
+
+it.each([
+	['en', 'Line ranking floor', '100 stop arrivals, 20 trips'],
+	['fr', 'Classement d’une ligne', '100 passages, 20 trajets'],
+] as const)(
+	'shows explicit units for the line ranking floor in %s and ignores unrelated ranking_minimum_sample values',
+	async (locale, label, expected) => {
+		const { unmount } = render(MethodCatalog, {
+			locale,
+			url: new URL(
+				locale === 'fr'
+					? 'https://transit1.yesid.dev/fr/metrics'
+					: 'https://transit1.yesid.dev/metrics',
+			),
+			city: 'stm',
+			period,
+			catalog: Promise.resolve<EngineResult<MethodEntry[]>>({ kind: 'answer', answer: catalog }),
+		});
+		const rightGlance = (await screen.findAllByText(label))[0].closest('dl')!;
+		expect(rightGlance).toHaveTextContent(expected);
+		expect(rightGlance).not.toHaveTextContent(/\b45\b/);
+		unmount();
+
+		const withoutLineFloor: MethodEntry[] = [
+			{ ...catalog[0], ranking_floors: undefined },
+			{ ...fixtureDelay, id: 'vehicle_reporting_gaps_per_100_hours', ranking_minimum_sample: 10 },
+		];
+		render(MethodCatalog, {
+			locale,
+			url: new URL(
+				locale === 'fr'
+					? 'https://transit1.yesid.dev/fr/metrics'
+					: 'https://transit1.yesid.dev/metrics',
+			),
+			city: 'stm',
+			period,
+			catalog: Promise.resolve<EngineResult<MethodEntry[]>>({
+				kind: 'answer',
+				answer: withoutLineFloor,
+			}),
+		});
+		const withoutFloorGlance = (
+			await screen.findAllByText(locale === 'fr' ? '30 passages' : '30 stop arrivals')
+		)[0].closest('dl')!;
+		expect(screen.queryByText(label)).toBeNull();
+		expect(withoutFloorGlance).not.toHaveTextContent(/\b10\b/);
+	},
+);
 
 it.each([
 	['answer', { kind: 'answer', answer: catalog } as EngineResult<MethodEntry[]>],
