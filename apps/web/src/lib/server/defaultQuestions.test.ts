@@ -9,12 +9,13 @@ import { load as daily } from '../../routes/[[lang=locale]]/receipt/+page.server
 import { load as health } from '../../routes/[[lang=locale]]/status/+page.server.ts';
 import { load as stops } from '../../routes/[[lang=locale]]/stops/+page.server.ts';
 import { load as vehicles } from '../../routes/[[lang=locale]]/vehicles/+page.server.ts';
+import { authenticatedWarmFetch, warmQuestions } from '../../../scripts/warm-default-views.ts';
 import {
-	stretchQuestions,
-	warmQuestions,
-	warmUntilAnswered,
-} from '../../../scripts/warm-default-views.ts';
-import { defaultCityQuestions, defaultPeriod, sharedDefaultQuestion } from './defaultQuestions.ts';
+	defaultCityQuestions,
+	defaultPeriod,
+	extendedCityQuestions,
+	sharedDefaultQuestion,
+} from './defaultQuestions.ts';
 import { frameClock, frameHref, presetPeriod } from '#lib/site/frameState.ts';
 import { getScheduleEdition } from './engine.ts';
 import { GET as mapRecord } from '../../routes/api/map-record/+server.ts';
@@ -167,6 +168,70 @@ it('warms the same ranges and questions overnight and in the afternoon on the sa
 	).toBe('2026-11-23');
 });
 
+it('plans every published preset, ranking measure and map reading using the rider question keys', () => {
+	const city = {
+		...providers[0],
+		record_through: '2026-11-27',
+		lines_without_live_data: [{ route_ids: ['B'], route_types: [] }],
+	};
+	const clock = frameClock(city, new Date('2026-11-29T10:00:00Z'));
+	const plan = extendedCityQuestions(city, clock, [{ id: 'A' }, { id: 'B' }, { id: 'A' }]);
+	const screens = plan.screens.map((url) => new URL(url));
+	const lines = plan.lines.map((url) => new URL(url));
+	const ranges = [
+		['2026-11-21', '2026-11-27'],
+		['2026-11-27', '2026-11-27'],
+		['2026-10-31', '2026-11-27'],
+		['2026-11-01', '2026-11-27'],
+		['2026-10-13', '2026-10-31'],
+	];
+	for (const [from, to] of ranges) {
+		for (const [measure, group] of [
+			['excess_wait_time', 'line_stop'],
+			['clear_run_time_lost', 'segment'],
+		]) {
+			expect(
+				screens.some(
+					({ searchParams: p }) =>
+						p.get('measure') === measure &&
+						p.get('group') === group &&
+						p.get('view') === 'map' &&
+						p.get('from') === from &&
+						p.get('to') === to,
+				),
+			).toBe(true);
+		}
+		expect(
+			screens.filter(
+				({ pathname, searchParams: p }) =>
+					pathname.endsWith('/ranking') &&
+					p.get('limit') === '500' &&
+					p.get('from') === from &&
+					p.get('to') === to,
+			),
+		).toHaveLength(16);
+	}
+	expect(plan.lines).toHaveLength(2 * (14 + 3));
+	expect(new Set(lines.map(({ searchParams: p }) => p.get('from')))).toEqual(
+		new Set(['2026-11-21', '2026-11-27']),
+	);
+	expect(
+		lines
+			.filter(({ searchParams: p }) => p.get('line') === 'B')
+			.every(({ searchParams: p }) =>
+				['scheduled_frequency', 'service_delivered'].includes(p.get('measure') ?? ''),
+			),
+	).toBe(true);
+	expect(
+		lines.some(
+			({ searchParams: p }) =>
+				p.get('line') === 'A' &&
+				p.get('measure') === 'alert_counts' &&
+				p.get('alert_details') === '1',
+		),
+	).toBe(true);
+});
+
 it.each([
 	[400, { message: 'invalid dates' }, 'invalid_request'],
 	[409, { reason: 'segment_runs_version_required' }, 'choose_line'],
@@ -207,7 +272,7 @@ it('keeps the source date in the network corridor response', async () => {
 	expect(await response.json()).toMatchObject({ evidence });
 });
 
-it('stays under 30 starts per rolling minute and waits for slow responses', async () => {
+it('runs one question at a time and waits only on engine or transport backpressure', async () => {
 	let clock = 0;
 	const starts: number[] = [];
 	const urls = Array.from({ length: 64 }, (_, index) => `https://example.test/v2/${index}`);
@@ -232,10 +297,8 @@ it('stays under 30 starts per rolling minute and waits for slow responses', asyn
 			return Response.json({});
 		},
 	});
-	expect(starts[1]).toBe(7_200);
-	for (const start of starts) {
-		expect(starts.filter((time) => time >= start && time < start + 60_000).length).toBeLessThan(30);
-	}
+	expect(starts.slice(0, 6)).toEqual([0, 5_000, 65_000, 65_000, 80_000, 80_000]);
+	expect(starts.at(-1)).toBe(80_000);
 	expect(requests.slice(0, 7).map(({ outcome }) => outcome)).toEqual([
 		'answered',
 		'busy',
@@ -248,61 +311,16 @@ it('stays under 30 starts per rolling minute and waits for slow responses', asyn
 	expect(requests).toHaveLength(urls.length);
 });
 
-it('warms network stretch timing for the long presets and waits out busy answers', async () => {
-	const city = {
-		id: 'fixture',
-		timezone: 'America/Toronto',
-		inputs: { i3_alerts: true },
-		record_through: '2026-11-26',
-	};
-	const urls = stretchQuestions(city, frameClock(city, new Date('2026-11-27T12:00:00Z')));
-	expect(urls.map((url) => Object.fromEntries(new URL(url).searchParams))).toEqual([
-		{
-			from: '2026-11-20',
-			to: '2026-11-26',
-			measure: 'stretch_timing',
-			group: 'stretch',
-			view: 'map',
-		},
-		{
-			from: '2026-10-30',
-			to: '2026-11-26',
-			measure: 'stretch_timing',
-			group: 'stretch',
-			view: 'map',
-		},
-		{
-			from: '2026-10-13', // last month also starts at the record's first day
-			to: '2026-10-31',
-			measure: 'stretch_timing',
-			group: 'stretch',
-			view: 'map',
-		},
-		{
-			from: '2026-10-13', // the record's first day bounds the 12 months
-			to: '2026-11-26',
-			measure: 'stretch_timing',
-			group: 'stretch',
-			view: 'map',
-		},
-	]);
-
-	let clock = 0;
-	const calls: number[] = [];
-	const requests = await warmUntilAnswered(urls.slice(0, 2), {
-		now: () => clock,
-		wait: async (ms) => void (clock += ms ?? 0),
-		limitMs: 120_000,
-		fetcher: async (url) => {
-			calls.push(clock);
-			// The first question is busy twice, then answers; the second never answers.
-			if (String(url) === urls[0] && calls.length < 3)
-				return new Response(null, { status: 503, headers: { 'Retry-After': '15' } });
-			if (String(url) === urls[0]) return Response.json({});
-			return new Response(null, { status: 503, headers: { 'Retry-After': '30' } });
-		},
-	});
-	expect(requests[0]).toMatchObject({ outcome: 'answered', attempts: 3, elapsedMs: 30_000 });
-	expect(requests[1]).toMatchObject({ outcome: 'busy', attempts: 4 });
-	expect(calls.slice(0, 3)).toEqual([0, 15_000, 30_000]);
+it('sends the existing bearer only to the protected route on the Transit proxy', async () => {
+	const upstream = vi.fn(async (_url: string | URL, _options?: RequestInit) => Response.json({}));
+	const fetchWarm = authenticatedWarmFetch('example-token', upstream);
+	await fetchWarm('https://data.yesid.dev/v2/demo/measure?measure=punctuality');
+	const [address, options] = upstream.mock.calls[0]!;
+	expect(String(address)).toBe(
+		'https://data.yesid.dev/v2/internal/warm/demo/measure?measure=punctuality',
+	);
+	expect(new Headers(options?.headers).get('authorization')).toBe('Bearer example-token');
+	expect(options?.redirect).toBe('error');
+	expect(() => fetchWarm('https://example.test/v2/demo/measure')).toThrow();
+	expect(upstream).toHaveBeenCalledOnce();
 });

@@ -1,87 +1,49 @@
-import { access } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { access, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
 	defaultCityQuestions,
 	defaultPeriod,
+	extendedCityQuestions,
 	sharedDefaultQuestion,
 	type WarmCity,
+	type WarmLine,
 } from '../src/lib/server/defaultQuestions.ts';
-import { frameClock, presetPeriod, type FrameClock } from '../src/lib/site/frameState.ts';
-import { citiesQuestion, periodQuestion, questionUrl } from '../src/lib/server/engineQuestion.ts';
+import { frameClock, presetPeriod } from '../src/lib/site/frameState.ts';
+import {
+	citiesQuestion,
+	QUESTION_ORIGIN,
+	questionUrl,
+	scheduleQuestion,
+} from '../src/lib/server/engineQuestion.ts';
 
-// Leave the engine slot available for rider traffic between background requests,
-// including after slow responses. The public limit is 30 misses per minute.
-const REQUEST_GAP_MS = 2_200;
 const REQUEST_TIMEOUT_MS = 30_000;
 
-// Whole-network stretch timing over long periods can take minutes. The engine says
-// busy and keeps going; the warm-up waits as asked and tries again until it answers.
-const STRETCH_PRESETS = ['7-days', '28-days', 'last-month', '12-months'] as const;
-const STRETCH_WAIT_LIMIT_MS = 20 * 60_000;
+type FetchQuestion = (url: string | URL, options?: RequestInit) => Promise<Response>;
 
-export function stretchQuestions(city: WarmCity, clock: FrameClock): string[] {
-	const urls = new Set<string>();
-	for (const preset of STRETCH_PRESETS) {
-		const period = presetPeriod(preset, clock);
-		if (!period) continue;
-		const question = periodQuestion(
-			{ city: city.id, from: period.from, to: period.to },
-			'/measure',
-			{
-				measure: 'stretch_timing',
-				group: 'stretch',
-				view: 'map',
-			},
-		);
-		urls.add(questionUrl(question).toString());
-	}
-	return [...urls];
+export function authenticatedWarmFetch(
+	token: string,
+	fetcher: FetchQuestion = fetch,
+): FetchQuestion {
+	return (address, options) => {
+		const url = new URL(address);
+		if (url.origin !== QUESTION_ORIGIN || !url.pathname.startsWith('/v2/')) {
+			throw new Error('Warm-up only accepts Transit question URLs');
+		}
+		const headers = new Headers(options?.headers);
+		headers.set('authorization', 'Bearer ' + token);
+		url.pathname = '/v2/internal/warm/' + url.pathname.slice('/v2/'.length);
+		return fetcher(url, { ...options, headers, redirect: 'error' });
+	};
 }
 
-export async function warmUntilAnswered(
-	urls: string[],
-	{
-		fetcher = fetch,
-		now = () => performance.now(),
-		wait = delay,
-		limitMs = STRETCH_WAIT_LIMIT_MS,
-	}: {
-		fetcher?: typeof fetch;
-		now?: () => number;
-		wait?: (ms: number) => Promise<void>;
-		limitMs?: number;
-	} = {},
-) {
-	const requests = [];
-	for (const url of urls) {
-		if (requests.length) await wait(REQUEST_GAP_MS);
-		const sent = now();
-		let attempts = 0;
-		let outcome: 'answered' | 'busy' | 'failed' = 'failed';
-		while (now() - sent < limitMs) {
-			attempts++;
-			let retryMs: number | null = null;
-			try {
-				const response = await fetcher(url, requestOptions());
-				await response.arrayBuffer();
-				if (response.ok && response.headers.get('x-transit-answer') !== 'last-good') {
-					outcome = 'answered';
-				} else if (response.status === 503 && response.headers.has('retry-after')) {
-					outcome = 'busy';
-					retryMs = Math.max(5, Number(response.headers.get('retry-after')) || 5) * 1000;
-				}
-			} catch {
-				// A timed-out request is retried like a busy answer: the engine keeps going.
-				outcome = 'busy';
-				retryMs = 15_000;
-			}
-			if (outcome === 'answered' || retryMs === null) break;
-			await wait(retryMs);
-		}
-		requests.push({ url, outcome, attempts, elapsedMs: Math.round(now() - sent) });
-	}
-	return requests;
+async function engineCredential() {
+	const path = process.env.ENGINE_ACCESS_TOKEN_FILE;
+	if (!path) throw new Error('Set ENGINE_ACCESS_TOKEN_FILE for the authenticated warmer');
+	const token = (await readFile(path, 'utf8')).trim();
+	if (!token || /[\r\n]/.test(token)) throw new Error('Invalid engine access token file');
+	return token;
 }
 
 function requestOptions() {
@@ -94,17 +56,24 @@ export async function warmQuestions(
 		fetcher = fetch,
 		now = () => performance.now(),
 		wait = delay,
-	}: { fetcher?: typeof fetch; now?: () => number; wait?: (ms: number) => Promise<void> } = {},
+	}: {
+		fetcher?: FetchQuestion;
+		now?: () => number;
+		wait?: (ms: number) => Promise<void>;
+	} = {},
 ) {
 	const start = now();
 	const requests = [];
+	// The VM allows one request per engine lane. Keep one request in flight across both cities.
 	for (const url of urls) {
-		if (requests.length) await wait(REQUEST_GAP_MS);
+		let backoffMs = 0;
 		const sent = now();
 		let outcome: 'answered' | 'busy' | 'deferred' | 'failed' = 'failed';
 		let hit = false;
 		let edge: string | null = null;
 		let status: number | null = null;
+		let bytes = 0;
+		let stored = false;
 		try {
 			const response = await fetcher(url, requestOptions());
 			status = response.status;
@@ -112,6 +81,7 @@ export async function warmQuestions(
 				response.headers.get('cache-status')?.includes('Transit; hit') === true ||
 				response.headers.get('x-transit-cache')?.toLowerCase() === 'hit';
 			edge = response.headers.get('cf-ray')?.match(/-([A-Z]{3})$/)?.[1] ?? null;
+			stored = /(?:^|, )store;desc=r2;dur=/.test(response.headers.get('server-timing') ?? '');
 			if (response.status === 409) {
 				const { reason } = await response.json();
 				if (
@@ -121,28 +91,44 @@ export async function warmQuestions(
 				)
 					outcome = 'deferred';
 			} else {
-				await response.arrayBuffer();
+				bytes = (await response.arrayBuffer()).byteLength;
 				if (response.ok && response.headers.get('content-type')?.includes('application/json')) {
 					if (response.headers.get('x-transit-answer') !== 'last-good') outcome = 'answered';
 				} else if (response.status === 503 && response.headers.has('retry-after')) {
 					outcome = 'busy';
+					backoffMs = Math.max(1, Number(response.headers.get('retry-after')) || 5) * 1000;
 				}
 			}
 		} catch {
 			// A transport failure is counted and the remaining questions still run.
+			backoffMs = 15_000;
 		}
-		requests.push({ outcome, status, hit, edge, elapsedMs: Math.round(now() - sent) });
+		requests.push({
+			outcome,
+			status,
+			hit,
+			edge,
+			bytes,
+			stored,
+			elapsedMs: Math.round(now() - sent),
+		});
+		// Carry engine backpressure across batch boundaries too.
+		if (backoffMs) await wait(backoffMs);
 	}
 	return { requests, elapsedMs: Math.round(now() - start) };
 }
 
-async function publicCities(): Promise<WarmCity[]> {
-	const response = await fetch(questionUrl(citiesQuestion), {
+async function publicCatalog(fetcher: FetchQuestion) {
+	const response = await fetcher(questionUrl(citiesQuestion), {
 		...requestOptions(),
 		headers: { 'cache-control': 'no-cache' },
 	});
 	if (!response.ok) throw new Error(`Public city catalog returned HTTP ${response.status}`);
-	const { providers } = (await response.json()) as { providers?: WarmCity[] };
+	const { providers, answer_revision, cleaning_version } = (await response.json()) as {
+		providers?: WarmCity[];
+		answer_revision?: string;
+		cleaning_version?: number;
+	};
 	if (
 		!Array.isArray(providers) ||
 		providers.length === 0 ||
@@ -157,21 +143,55 @@ async function publicCities(): Promise<WarmCity[]> {
 	) {
 		throw new Error('Invalid public city catalog');
 	}
-	return providers;
+	return {
+		providers,
+		answer_revision,
+		cleaning_version,
+		receiptsRevision: response.headers.get('x-transit-record-receipts'),
+	};
+}
+
+async function scheduledLines(city: WarmCity, fetcher: FetchQuestion): Promise<WarmLine[]> {
+	const url = questionUrl(scheduleQuestion(city.id));
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const response = await fetcher(url, requestOptions());
+		const refreshing = response.headers.get('x-transit-cache') === 'stale';
+		if (response.ok && !refreshing) {
+			const { schedule } = (await response.json()) as { schedule?: { routes?: WarmLine[] } };
+			if (
+				Array.isArray(schedule?.routes) &&
+				schedule.routes.length &&
+				schedule.routes.every((route) => typeof route?.id === 'string' && route.id)
+			) {
+				return schedule.routes;
+			}
+			throw new Error(`No lines in the current schedule for ${city.id}`);
+		}
+		await response.body?.cancel();
+		if (!refreshing && response.status !== 503) {
+			throw new Error(`Current schedule for ${city.id} returned HTTP ${response.status}`);
+		}
+		// A stale read starts the proxy's background refresh. Give it time to publish.
+		await delay(Math.max(5, Number(response.headers.get('retry-after')) || 0) * 1000);
+	}
+	throw new Error(`Current schedule for ${city.id} is still refreshing`);
 }
 
 async function main(args: string[]) {
 	const dryRun = args.includes('--dry-run');
 	const verifyCache = args.includes('--verify-cache');
+	const extended = args.includes('--extended') || process.env.ENGINE_WARM_EXTENDED === '1';
 	if (
-		args.some((arg) => arg !== '--dry-run' && arg !== '--verify-cache') ||
+		args.some((arg) => !['--dry-run', '--verify-cache', '--extended'].includes(arg)) ||
 		(dryRun && verifyCache)
 	) {
-		throw new Error('Usage: bun warm-default-views.ts [--dry-run | --verify-cache]');
+		throw new Error('Usage: bun warm-default-views.ts [--dry-run | --verify-cache] [--extended]');
 	}
 	const started = performance.now();
 	const now = new Date();
-	const cities = await publicCities();
+	const fetcher = dryRun ? fetch : authenticatedWarmFetch(await engineCredential());
+	const catalog = await publicCatalog(fetcher);
+	const cities = catalog.providers;
 	const root = process.env.ENGINE_CLEAN_ROOT;
 	const version = process.env.ENGINE_CLEANING_VERSION;
 	if (!dryRun && (!root || !version || !/^[1-9][0-9]*$/.test(version))) {
@@ -180,7 +200,8 @@ async function main(args: string[]) {
 	const missing: string[] = [];
 	const defaults = [];
 	const followUps = [];
-	const stretches: { city: string; urls: string[] }[] = [];
+	const extraScreens: { city: string; pass: string; urls: string[] }[] = [];
+	const extraLines: typeof extraScreens = [];
 	for (const city of cities) {
 		const clock = frameClock(city, now);
 		const period = defaultPeriod(clock);
@@ -207,29 +228,81 @@ async function main(args: string[]) {
 		}
 		const extraUrls = [...uniqueUrls].slice(defaultUrls.length);
 		if (extraUrls.length) followUps.push({ city: city.id, pass: 'follow-up', urls: extraUrls });
-		stretches.push({ city: city.id, urls: stretchQuestions(city, clock) });
+		if (extended) {
+			const { screens, lines } = extendedCityQuestions(
+				city,
+				clock,
+				await scheduledLines(city, fetcher),
+			);
+			extraScreens.push({ city: city.id, pass: 'extended screens', urls: screens });
+			extraLines.push({ city: city.id, pass: 'extended lines', urls: lines });
+		}
 	}
 	const batches = [
 		...defaults,
 		{ city: null, pass: 'default', urls: [sharedDefaultQuestion] },
 		...followUps,
 	];
+	const seen = new Set(batches.flatMap(({ urls }) => urls));
+	const extra = [...extraScreens, ...extraLines].map((batch) => ({
+		...batch,
+		urls: batch.urls.filter((url) => {
+			if (seen.has(url)) return false;
+			seen.add(url);
+			return true;
+		}),
+	}));
 	if (dryRun) {
-		console.log([...batches, ...stretches].flatMap(({ urls }) => urls).join('\n'));
+		console.log([...batches, ...extra].flatMap(({ urls }) => urls).join('\n'));
 		return;
 	}
+	const state =
+		extended && process.env.STATE_DIRECTORY
+			? join(process.env.STATE_DIRECTORY, 'extended-generation')
+			: null;
+	const generation = createHash('sha256')
+		.update(
+			JSON.stringify([
+				catalog.cleaning_version,
+				catalog.answer_revision,
+				catalog.receiptsRevision,
+				batches,
+				extra,
+			]),
+		)
+		.digest('hex');
+	const alreadyWarmed =
+		state &&
+		(await readFile(state, 'utf8').catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== 'ENOENT') throw error;
+			return null;
+		})) === generation;
 
 	let sent = 0;
 	let answered = 0;
 	let busy = 0;
 	let deferred = 0;
 	let failed = 0;
-	for (const { city, pass, urls } of batches) {
-		if (sent) await delay(REQUEST_GAP_MS);
-		const { requests, elapsedMs } = await warmQuestions(urls);
+	let hits = 0;
+	let responseBytes = 0;
+	let stored = 0;
+	let storedBytes = 0;
+	let incompleteExtended = false;
+	for (const { city, pass, urls } of alreadyWarmed ? batches : [...batches, ...extra]) {
+		if (!urls.length) continue;
+		const extendedBatch = pass.startsWith('extended ');
+		const { requests, elapsedMs } = await warmQuestions(urls, { fetcher });
 		const outcomes = { answered: 0, busy: 0, deferred: 0, failed: 0 };
 		for (const [index, request] of requests.entries()) {
 			outcomes[request.outcome]++;
+			responseBytes += request.bytes;
+			if (request.hit) hits++;
+			if (request.stored) {
+				stored++;
+				storedBytes += request.bytes;
+			}
+			if (extendedBatch && (request.outcome !== 'answered' || !(request.hit || request.stored)))
+				incompleteExtended = true;
 			if (request.outcome !== 'answered') {
 				console.log(JSON.stringify({ city, pass, url: urls[index], ...request }));
 			}
@@ -241,16 +314,17 @@ async function main(args: string[]) {
 		deferred += outcomes.deferred;
 		failed += outcomes.failed;
 	}
-	// Long stretch questions come last, so rider-facing views are warm first.
-	for (const { city, urls } of stretches) {
-		await delay(REQUEST_GAP_MS);
-		for (const request of await warmUntilAnswered(urls)) {
-			console.log(JSON.stringify({ city, pass: 'stretch', ...request }));
-			sent++;
-			if (request.outcome === 'answered') answered++;
-			else if (request.outcome === 'busy') busy++;
-			else failed++;
-		}
+	if (
+		state &&
+		!alreadyWarmed &&
+		sent &&
+		!missing.length &&
+		!busy &&
+		!failed &&
+		!incompleteExtended
+	) {
+		await writeFile(`${state}.tmp`, generation);
+		await rename(`${state}.tmp`, state);
 	}
 	let probesPassed = true;
 	if (verifyCache) {
@@ -258,8 +332,7 @@ async function main(args: string[]) {
 			...defaults.flatMap(({ urls }) => urls.slice(0, 1)),
 			...defaults.flatMap(({ urls }) => urls.slice(1, 3)),
 		].slice(0, 3);
-		await delay(REQUEST_GAP_MS);
-		const { requests } = await warmQuestions(probeUrls);
+		const { requests } = await warmQuestions(probeUrls, { fetcher });
 		const probes = requests.map((request, index) => ({ url: probeUrls[index], ...request }));
 		console.log(JSON.stringify({ probes }));
 		probesPassed =
@@ -273,10 +346,15 @@ async function main(args: string[]) {
 			busy,
 			deferred,
 			failed,
+			hits,
+			responseBytes,
+			stored,
+			storedBytes,
+			incompleteExtended,
 			elapsedMs: Math.round(performance.now() - started),
 		}),
 	);
-	if (missing.length || busy || failed || !probesPassed) {
+	if (missing.length || busy || failed || incompleteExtended || !probesPassed) {
 		process.exitCode = 1;
 	}
 }
