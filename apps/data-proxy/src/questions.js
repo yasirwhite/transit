@@ -3,12 +3,15 @@ import { CleanObjectChanged, cleanDownloadStore } from "./clean-download-store.j
 import { CORS_HEADERS, PREFLIGHT_HEADERS } from "./cors.js";
 import { readLiveTrips } from "./live-trips.js";
 import { parseQuestion } from "./question-params.js";
+import { hasEngineBearer, readPurgeState, receiptScope } from "./record-cache.js";
 
 export const CLOSED_TTL = 7 * 24 * 60 * 60;
 export const OPEN_TTL = 30;
 const LIVE_TTL = 5;
 // Timetables and vehicle IDs can change when the mirror updates without a code revision.
 const INDEX_REFRESH_MS = 60 * 60 * 1000;
+// Scope the shared objects to a cache-only prefix with a matching bucket lifecycle rule.
+const SHARED_ANSWER_PREFIX = "settled/v1/";
 const FRESH_UNTIL = "x-transit-cache-fresh-until";
 const INDEX_REVISION = "x-transit-cache-index-revision";
 const INDEX_ROUTES = new Set(["schedule-index", "schedule-map", "corridor-map", "search-index"]);
@@ -42,12 +45,13 @@ const LAST_GOOD_TTL = 30 * 24 * 60 * 60;
 const CITY_CATALOG_KEY = "transit-city-catalog";
 const VERSION_HEADER = "x-transit-cleaning-version";
 const REVISION_HEADER = "x-transit-answer-revision";
+const RECEIPTS_HEADER = "x-transit-record-receipts";
 const PENDING_DAYS_HEADER = "x-transit-days-pending";
 const MAX_RECORD_BUDGET_MS = 45_000;
 const PUBLIC_HEADERS = {
   ...CORS_HEADERS,
   "access-control-expose-headers":
-    `${CORS_HEADERS["access-control-expose-headers"]}, Retry-After, X-Transit-Answer, X-Transit-Cache, Server-Timing`,
+    `${CORS_HEADERS["access-control-expose-headers"]}, Retry-After, X-Transit-Answer, X-Transit-Cache, X-Transit-Record-Receipts, Server-Timing`,
   "cache-control": "no-store",
 };
 
@@ -243,14 +247,49 @@ async function remember(cache, key, ttl, body, contentType, headers = {}) {
   await cache.put(key, answer);
 }
 
+async function readSharedAnswer(bucket, key, cache, cacheKey, ctx) {
+  try {
+    const object = await bucket.get(`${SHARED_ANSWER_PREFIX}${key}`);
+    if (!object) return null;
+    const contentType = object.httpMetadata?.contentType;
+    const remaining = Math.ceil((object.uploaded.getTime() + LAST_GOOD_TTL * 1000 - Date.now()) / 1000);
+    if (!contentType || remaining <= 0) {
+      await object.body.cancel();
+      return null;
+    }
+    const response = publicAnswer(object.body, contentType, { cached: true, source: "r2" });
+    if (cache) ctx.waitUntil(remember(
+      cache, cacheKey, Math.min(CLOSED_TTL, remaining), response.clone().body, contentType,
+    )
+      .catch(() => console.warn("Transit question cache write failed")));
+    return response;
+  } catch {
+    console.warn("Shared transit answer read failed");
+    return null;
+  }
+}
+
 export function serveQuestion(request, env, ctx, publicCities) {
-  return answerQuestion(request, env, ctx, publicCities, request.headers.get("cf-connecting-ip"));
+  return answerQuestion(request, env, ctx, publicCities, {
+    visitorIp: request.headers.get("cf-connecting-ip"),
+  });
+}
+
+export const WARM_ROUTE_PREFIX = "/v2/internal/warm/";
+const WARM_ROUTES = new Set(["cities", "how-we-measure", "schedule-index", "measure", "ranking", "data-health"]);
+
+export async function serveWarmQuestion(request, env, ctx, publicCities) {
+  if (request.method !== "GET") return message(405, "use GET", { allow: "GET" });
+  if (!await hasEngineBearer(request, env.TRANSIT1_ENGINE_ACCESS_TOKEN)) return message(401, "unauthorized");
+  return answerQuestion(request, env, ctx, publicCities, { warm: true });
 }
 
 export function serveBoundQuestion(request, env, ctx, publicCities) {
   const deadline = Number(request.headers.get("x-transit-record-deadline"));
-  return answerQuestion(request, env, ctx, publicCities, request.headers.get("x-transit-visitor-ip"),
-    deadline > Date.now() ? Math.min(deadline, Date.now() + MAX_RECORD_BUDGET_MS) : undefined);
+  return answerQuestion(request, env, ctx, publicCities, {
+    visitorIp: request.headers.get("x-transit-visitor-ip"),
+    deadline: deadline > Date.now() ? Math.min(deadline, Date.now() + MAX_RECORD_BUDGET_MS) : undefined,
+  });
 }
 
 export async function probeEngine(env, signal) {
@@ -317,8 +356,9 @@ async function serveLive(env, ctx, origin, question, visitorIp) {
   }
 }
 
-async function answerQuestion(request, env, ctx, publicCities, visitorIp, deadline) {
+async function answerQuestion(request, env, ctx, publicCities, { visitorIp, deadline, warm = false }) {
   const url = new URL(request.url);
+  if (warm) url.pathname = `/v2/${url.pathname.slice(WARM_ROUTE_PREFIX.length)}`;
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
@@ -334,6 +374,8 @@ async function answerQuestion(request, env, ctx, publicCities, visitorIp, deadli
     return message(400, error instanceof URIError ? "invalid query encoding" : error.message);
   }
   if (!question) return message(404, "not found");
+  if (warm && (!WARM_ROUTES.has(question.route) ||
+      (question.city !== null && !publicCities?.has(question.city)))) return message(404, "not found");
   if (question.route === "live" || question.route === "live-trips") {
     if (!publicCities?.has(question.city)) return message(404, "not found");
     return serveLive(env, ctx, url.origin, question, visitorIp);
@@ -349,22 +391,34 @@ async function answerQuestion(request, env, ctx, publicCities, visitorIp, deadli
   }
 
   let admission;
-  const authorize = () => admission ??= admit(env, visitorIp);
+  // The warmer uses the same cache key and engine queue as public requests.
+  const authorize = () => warm ? null : admission ??= admit(env, visitorIp);
 
-  const cities = await loadPublicCities(
-    env, cache, url.origin, authorize, ctx,
-    // The mirror's warm-up revalidates the public catalog immediately after copying.
-    question.route === "cities" &&
-      /(?:^|,)\s*no-cache\s*(?:,|$)/i.test(request.headers.get("cache-control") ?? ""),
-  );
+  const [cities, purges] = await Promise.all([
+    loadPublicCities(
+      env, cache, url.origin, authorize, ctx,
+      // The mirror's warm-up revalidates the public catalog immediately after copying.
+      question.route === "cities" &&
+        /(?:^|,)\s*no-cache\s*(?:,|$)/i.test(request.headers.get("cache-control") ?? ""),
+    ),
+    question.start && !question.stretch && publicCities?.has(question.city) && env.QUESTION_ANSWERS
+      ? readPurgeState(env.QUESTION_ANSWERS, question.city).then(({ days }) => days).catch(() => null)
+      : {},
+  ]);
   if (question.route === "cities") {
     if (cities.error) return cities.error;
     const catalog = JSON.parse(cities.body);
-    catalog.providers = catalog.providers.map((provider) => ({
+    const receiptsRevision = catalog.record_receipts_revision;
+    delete catalog.record_receipts_revision;
+    catalog.providers = catalog.providers.map(({ record_receipts: _, ...provider }) => ({
       ...provider,
       basemap_v2_url: publicBasemapUrl(provider.id, provider.basemap_url),
     }));
-    return publicAnswer(JSON.stringify(catalog), "application/json", cities);
+    const response = publicAnswer(JSON.stringify(catalog), "application/json", cities);
+    if (typeof receiptsRevision === "string" && /^[a-f0-9]{64}$/.test(receiptsRevision)) {
+      response.headers.set(RECEIPTS_HEADER, receiptsRevision);
+    }
+    return response;
   }
   const catalog = cities.body && JSON.parse(cities.body);
   const index = INDEX_ROUTES.has(question.route);
@@ -373,10 +427,21 @@ async function answerQuestion(request, env, ctx, publicCities, visitorIp, deadli
 
   const version = cleaningVersion(catalog?.cleaning_version);
   const revision = answerRevision(catalog?.answer_revision);
-  const key = version && revision ? `${version}/${revision}${question.key}` : null;
+  // Check one shared purge receipt before the local cache. A purge must change the key even in
+  // locations that cached the old answer, including those where an old query is still running.
+  const scope = question.start && !question.stretch && purges
+    ? receiptScope(question.start, question.end, city?.record_receipts, purges) : null;
+  const edition = scope ? `/${await hash(scope)}` : "";
+  // Stretch days and month rollups have separate receipts that this catalog does not identify.
+  // Leave their answers with the engine, including when an older proxy saved a copy.
+  const key = !question.stretch && version && revision && purges !== null
+    ? `${version}/${revision}${edition}${question.key}` : null;
   const cacheKey = key && new Request(`${url.origin}/__transit_question_cache/v2/${key}`);
   const today = question.end && city && serviceToday(city.timezone);
   const closed = !!today && question.end < today;
+  // The method registry is built from the same engine code as the answer revision.
+  const registry = question.route === "how-we-measure";
+  const reusable = closed || registry;
   if (index && key) {
     return serveIndex(env, ctx, cache, url.origin, question, version, revision, city, authorize);
   }
@@ -386,8 +451,13 @@ async function answerQuestion(request, env, ctx, publicCities, visitorIp, deadli
     cached: true, source: "edge",
   });
 
-  const storageKey = key && env.QUESTION_LAST_GOOD && await hash(key);
-  if (closed && storageKey) {
+  const shared = reusable ? env.QUESTION_ANSWERS : undefined;
+  const storageKey = key && (shared || env.QUESTION_LAST_GOOD) && await hash(key);
+  if (reusable && storageKey) {
+    if (shared) {
+      const response = await readSharedAnswer(shared, storageKey, cache, cacheKey, ctx);
+      if (response) return response;
+    }
     const saved = await savedAnswer(env, storageKey);
     if (saved?.value != null && saved.metadata?.settled === true && saved.metadata.contentType) {
       const { value, metadata: { contentType } } = saved;
@@ -477,20 +547,35 @@ async function answerQuestion(request, env, ctx, publicCities, visitorIp, deadli
       return lastGood(env, key);
     }
     if (question.map && !Array.isArray(json.state)) return lastGood(env, key);
-    settled = response.headers.get(PENDING_DAYS_HEADER) === "0";
-    matchesCatalog = response.headers.get(VERSION_HEADER) === version && reportedRevision === revision;
+    settled = registry || response.headers.get(PENDING_DAYS_HEADER) === "0";
+    const receiptRevision = question.start && catalog?.record_receipts_revision;
+    matchesCatalog = response.headers.get(VERSION_HEADER) === version && reportedRevision === revision &&
+      (!receiptRevision || response.headers.get(RECEIPTS_HEADER) === receiptRevision);
   } catch {
     return lastGood(env, key);
   }
 
   if (cacheKey && matchesCatalog) {
-    const ttl = closed && settled ? CLOSED_TTL : OPEN_TTL;
+    const ttl = reusable && settled ? CLOSED_TTL : OPEN_TTL;
     ctx.waitUntil(remember(cache, cacheKey, ttl, body, contentType)
       .catch(() => console.warn("Transit question cache write failed")));
-    if (storageKey) {
+    let sharedStored = false;
+    if (shared && storageKey && settled) {
+      // Wait for the globally visible write before calling this request complete. A failed cache
+      // write must never turn a successful engine answer into an error.
+      try {
+        const started = performance.now();
+        await shared.put(`${SHARED_ANSWER_PREFIX}${storageKey}`, body, { httpMetadata: { contentType } });
+        sharedStored = true;
+        timing += `, store;desc=r2;dur=${(performance.now() - started).toFixed(2)}`;
+      } catch {
+        console.warn("Shared transit answer write failed");
+      }
+    }
+    if (storageKey && env.QUESTION_LAST_GOOD && !sharedStored) {
       ctx.waitUntil(env.QUESTION_LAST_GOOD.put(storageKey, body, {
         expirationTtl: LAST_GOOD_TTL,
-        metadata: { contentType, settled: closed && settled },
+        metadata: { contentType, settled: reusable && settled },
       }).catch(() => console.warn("Last-good transit answer write failed")));
     }
   }

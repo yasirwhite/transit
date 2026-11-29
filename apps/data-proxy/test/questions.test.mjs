@@ -370,6 +370,47 @@ function fixture(t, respond = () => Response.json(ANSWER, {
   return { fetch, env, answers, saved, requests, cityRequests, cities, visitors, engine };
 }
 
+test("only authenticated warming bypasses visitor admission and fills the public cache", async (t) => {
+  const f = fixture(t);
+  let visitorAdmissions = 0;
+  f.env.QUESTION_LIMIT.limit = async () => {
+    visitorAdmissions++;
+    return { success: false };
+  };
+  const warm = (path) => path.replace("/v2/", "/v2/internal/warm/");
+  const valid = { authorization: "Bearer fixture-token" };
+
+  assert.equal((await f.fetch(warm(MEASURE))).status, 401);
+  assert.equal((await f.fetch(warm(MEASURE), { authorization: "Bearer wrong" })).status, 401);
+  assert.equal((await f.fetch(warm(MEASURE), valid, "POST")).status, 405);
+  assert.equal((await f.fetch(warm(MEASURE.replace("/demo/", "/private/")), valid)).status, 404);
+  assert.equal((await f.fetch(warm("/v2/demo/live"), valid)).status, 404);
+  assert.equal(f.cityRequests.length + f.requests.length + visitorAdmissions, 0);
+
+  assert.equal((await f.fetch(MEASURE, valid)).status, 503);
+  assert.equal(visitorAdmissions, 1);
+  assert.deepEqual(await (await f.fetch(warm(MEASURE), valid)).json(), ANSWER);
+  assert.equal(f.cityRequests.length, 1);
+  assert.equal(f.requests.length, 1);
+  assert.equal(visitorAdmissions, 1);
+  const fromPublicCache = await f.fetch(MEASURE);
+  assert.equal(fromPublicCache.headers.get("cache-status"), "Transit; hit");
+  assert.deepEqual(await fromPublicCache.json(), ANSWER);
+  assert.equal(visitorAdmissions, 1);
+});
+
+test("warming is still subject to engine backpressure", async (t) => {
+  const f = fixture(t, () => Response.json({ message: "busy" }, {
+    status: 503, headers: { "retry-after": "3" },
+  }));
+  const result = await f.fetch(MEASURE.replace("/v2/", "/v2/internal/warm/"), {
+    authorization: "Bearer fixture-token",
+  });
+  assert.equal(result.status, 503);
+  assert.equal(result.headers.get("retry-after"), "3");
+  assert.equal(f.visitors.length, 0);
+});
+
 test("dated public routes accept the same query names as the engine HTTP parser", () => {
   const source = readFileSync(
     new URL("../../engine/src/transit_engine/server.py", import.meta.url), "utf8",
@@ -480,6 +521,62 @@ test("forwards stretch timing layers and falls back for engines without them", a
     assert.equal(response.status, 409);
     assert.deepEqual(await response.json(), { reason: "map_layer_unsupported" });
   }
+});
+
+test("stretch-only repairs bypass old answers while Record keeps shared reuse", async (t) => {
+  const measures = ["stretch_timing", "stretch_time_lost", "stretch_clear_run_speed"];
+  const answer = (measure, passes) => ({ measure, passes: [passes], state: ["measured"] });
+  const receiptsRevision = "d".repeat(64);
+  const headers = { "x-transit-days-pending": "0", "x-transit-record-receipts": receiptsRevision };
+  let stretchReceipt = { passes: 30 };
+  const f = fixture(t, (request) => {
+    const measure = new URL(request.url).searchParams.get("measure");
+    return Response.json(measures.includes(measure) ? answer(measure, stretchReceipt.passes) : ANSWER, { headers });
+  });
+  const ordinaryReceipts = { "2020-01-01": "a".repeat(64), "2020-01-02": "b".repeat(64) };
+  f.cities.providers[0].record_receipts = ordinaryReceipts;
+  f.cities.record_receipts_revision = receiptsRevision;
+  const objects = new Map();
+  f.env.QUESTION_ANSWERS = {
+    async get(key) {
+      const saved = objects.get(key);
+      if (saved) return { ...saved, body: new Response(saved.body).body };
+      return null;
+    },
+    async put(key, body, { httpMetadata }) {
+      objects.set(key, { body, httpMetadata, uploaded: new Date() });
+    },
+  };
+
+  assert.deepEqual(await (await f.fetch(MEASURE)).json(), ANSWER);
+  const origin = "https://data.yesid.dev";
+  const ordinaryKey = parseQuestion(new URL(MEASURE, origin)).key;
+  const prefix = [...f.answers.keys()].find((key) => key.endsWith(ordinaryKey)).slice(0, -ordinaryKey.length);
+  const paths = measures.map((measure) => `/v2/demo/measure?${WINDOW}&view=map&group=stretch&measure=${measure}`);
+  for (const [index, path] of paths.entries()) {
+    // A previous Worker could leave a closed answer under the ordinary receipt identity.
+    const legacyKey = prefix + parseQuestion(new URL(path, origin)).key;
+    f.answers.set(legacyKey, { expiresAt: Date.now() + 60_000, response: Response.json(answer(measures[index], 20)) });
+    const first = await f.fetch(path);
+    assert.deepEqual(await first.json(), answer(measures[index], 30));
+    assert.equal(first.headers.get("cache-control"), "no-store");
+  }
+
+  // Only the stretch source is published again. The ordinary manifest and both revisions stay put.
+  stretchReceipt = { passes: 42 };
+  for (const [index, path] of paths.entries()) {
+    const repaired = await f.fetch(path);
+    assert.match(repaired.headers.get("server-timing"), /src;desc=engine, cache;desc=miss/);
+    assert.deepEqual(await repaired.json(), answer(measures[index], 42));
+  }
+  assert.equal(objects.size, 1);
+  assert.deepEqual([...f.saved.keys()], ["transit-city-catalog"]);
+
+  f.answers.clear();
+  const ordinary = await f.fetch(MEASURE);
+  assert.equal(ordinary.headers.get("server-timing"), "src;desc=r2, cache;desc=hit");
+  assert.deepEqual(await ordinary.json(), ANSWER);
+  assert.equal(f.requests.length, 1 + 2 * measures.length);
 });
 
 test("only the bound entrypoint uses the forwarded visitor IP", async (t) => {
@@ -913,9 +1010,9 @@ test("the engine owns the CSV and bilingual registry representations", async (t)
   const stale = await f.fetch(exportPath);
   assert.equal(stale.headers.get("x-transit-answer"), "last-good");
   assert.equal(await stale.text(), csv);
-  const staleCatalog = await f.fetch(catalogPath);
-  assert.equal(staleCatalog.headers.get("x-transit-answer"), "last-good");
-  assert.deepEqual(await staleCatalog.json(), methods);
+  const savedCatalog = await f.fetch(catalogPath);
+  assert.equal(savedCatalog.headers.get("server-timing"), "src;desc=kv, cache;desc=hit");
+  assert.deepEqual(await savedCatalog.json(), methods);
 });
 
 test("engine busy keeps Retry-After even with a last good answer", async (t) => {
@@ -1209,6 +1306,109 @@ test("the deployment probe accepts an aging catalogue until a refill actually fa
   assert.deepEqual(await probe(), []);
 });
 
+test("a second edge can read a settled R2 answer immediately without engine admission", async (t) => {
+  const f = fixture(t);
+  const objects = new Map();
+  f.env.QUESTION_ANSWERS = {
+    async get(key) {
+      const stored = objects.get(key);
+      return stored && { ...stored, body: new Response(stored.body).body };
+    },
+    async put(key, body, { httpMetadata }) {
+      assert.match(key, /^settled\/v1\/[a-f0-9]{64}$/);
+      objects.set(key, { body, httpMetadata, uploaded: new Date() });
+    },
+  };
+
+  assert.deepEqual(await (await f.fetch(MEASURE)).json(), ANSWER);
+  assert.equal(objects.size, 1);
+  assert.deepEqual([...f.saved.keys()], ["transit-city-catalog"]);
+  // Another location has neither this answer's edge entry nor a visible KV write.
+  f.answers.clear();
+  const fromShared = await f.fetch(`${MEASURE}&include_method=1`);
+  assert.equal(fromShared.headers.get("server-timing"), "src;desc=r2, cache;desc=hit");
+  assert.deepEqual(await fromShared.json(), ANSWER);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.visitors.length, 1);
+
+  const differentQuestion = await f.fetch(`${MEASURE}&group=day`);
+  assert.match(differentQuestion.headers.get("server-timing"), /cache;desc=miss/);
+  assert.equal(objects.size, 2);
+
+  f.cities.cleaning_version = f.engine.version = 7;
+  await f.fetch("/v2/cities", { "cache-control": "no-cache" });
+  const fromNewData = await f.fetch(MEASURE);
+  assert.match(fromNewData.headers.get("server-timing"), /cache;desc=miss.*store;desc=r2/);
+  assert.equal(objects.size, 3);
+});
+
+test("replacing one clean receipt invalidates only the answers that use that date", async (t) => {
+  let value = 1;
+  let revision = "d".repeat(64);
+  const f = fixture(t, () => Response.json({ value }, { headers: {
+    "x-transit-days-pending": "0", "x-transit-record-receipts": revision,
+  } }));
+  const unaffected = MEASURE.replace("2020-01-01&to=2020-01-02", "2020-01-03&to=2020-01-04");
+  const receipts = { "2020-01-02": "a".repeat(64), "2020-01-03": "b".repeat(64) };
+  f.cities.providers[0].record_receipts = receipts;
+  f.cities.record_receipts_revision = revision;
+  assert.deepEqual(await (await f.fetch(MEASURE)).json(), { value: 1 });
+  assert.deepEqual(await (await f.fetch(unaffected)).json(), { value: 1 });
+  value = 2;
+  receipts["2020-01-02"] = "c".repeat(64);
+  f.cities.record_receipts_revision = "e".repeat(64);
+  const publication = await f.fetch("/v2/cities", { "cache-control": "no-cache" });
+  assert.equal(publication.headers.get("x-transit-record-receipts"), f.cities.record_receipts_revision);
+  assert.equal((await publication.json()).providers[0].record_receipts, undefined);
+  // A fallback engine with a different mirror can answer, but cannot refill this cache key.
+  assert.deepEqual(await (await f.fetch(MEASURE)).json(), { value: 2 });
+  revision = f.cities.record_receipts_revision;
+  assert.deepEqual(await (await f.fetch(MEASURE)).json(), { value: 2 });
+  assert.deepEqual(await (await f.fetch(unaffected)).json(), { value: 1 });
+  await f.fetch(MEASURE);
+  assert.equal(f.requests.length, 4);
+});
+
+test("only an authorized purge rotates overlapping answers, even behind a local hit", async (t) => {
+  let value = 1;
+  const f = fixture(t, () => Response.json({ value }, { headers: { "x-transit-days-pending": "0" } }));
+  const objects = new Map();
+  f.env.QUESTION_ANSWERS = {
+    async get(key) {
+      const saved = objects.get(key);
+      if (!saved) return null;
+      const response = new Response(saved.body);
+      return { ...saved, body: response.body, json: () => response.json() };
+    },
+    async put(key, body, { onlyIf, httpMetadata }) {
+      const old = objects.get(key);
+      if ((onlyIf?.etagDoesNotMatch === "*" && old) ||
+          (onlyIf?.etagMatches && onlyIf.etagMatches !== old?.etag)) return null;
+      const entry = { body, httpMetadata, uploaded: new Date(), etag: crypto.randomUUID() };
+      objects.set(key, entry);
+      return entry;
+    },
+  };
+  await f.fetch(MEASURE);
+  const unrelated = MEASURE.replace("2020-01-01&to=2020-01-02", "2020-01-03&to=2020-01-04");
+  await f.fetch(unrelated);
+  const purge = "/v2/admin/purge-record?city=demo&from=2020-01-02&to=2020-01-02";
+  const headers = { authorization: "Bearer fixture-token" };
+  assert.equal((await f.fetch(purge)).status, 405);
+  assert.equal((await f.fetch(purge, { authorization: "Bearer wrong" }, "POST")).status, 401);
+  assert.equal((await f.fetch(purge.replace("=demo", "=private-city"), headers, "POST")).status, 400);
+  assert.equal((await f.fetch(`${purge}&to=2020-01-03`, headers, "POST")).status, 400);
+  assert.equal(objects.size, 2);
+
+  const result = await f.fetch(purge, headers, "POST");
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).days, 1);
+  value = 2;
+  assert.deepEqual(await (await f.fetch(MEASURE)).json(), { value: 2 });
+  assert.deepEqual(await (await f.fetch(unrelated)).json(), { value: 1 });
+  assert.equal(f.requests.length, 3);
+});
+
 test("a settled period reuses a shared answer after edge eviction without spending admission", async (t) => {
   const f = fixture(t);
   await f.fetch(MEASURE);
@@ -1220,6 +1420,17 @@ test("a settled period reuses a shared answer after edge eviction without spendi
   assert.equal(f.requests.length, 1);
   assert.equal(f.visitors.length, 1);
   assert.equal((await f.fetch(MEASURE)).headers.get("cache-status"), "Transit; hit");
+});
+
+test("the versioned method registry survives the live catalog TTL", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const f = fixture(t, () => Response.json([{ id: "on_time" }]));
+  const url = "/v2/how-we-measure";
+  assert.deepEqual(await (await f.fetch(url)).json(), [{ id: "on_time" }]);
+  t.mock.timers.tick(60_000);
+  const shared = await f.fetch(url);
+  assert.equal(shared.headers.get("cache-status"), "Transit; hit");
+  assert.equal(f.requests.length, 1);
 });
 
 test("indexes retain the last response while an updated revision refreshes", async (t) => {

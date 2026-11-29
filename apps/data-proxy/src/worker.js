@@ -3,7 +3,8 @@ import { serveCleanBasemap } from "./basemap.js";
 import { CORS_HEADERS, PREFLIGHT_HEADERS } from "./cors.js";
 import { isDownloadPath, serveDownload } from "./downloads.js";
 import { serveKpis } from "./kpis.js";
-import { serveQuestion } from "./questions.js";
+import { serveQuestion, serveWarmQuestion, WARM_ROUTE_PREFIX } from "./questions.js";
+import { purgeRecord } from "./record-cache.js";
 import { serveSnapshot } from "./snapshot-response.js";
 
 const KEY_PREFIX = "/data/";
@@ -24,6 +25,8 @@ function errorResponse(status, extraHeaders = {}) {
 export default {
   async fetch(request, env, ctx, publicCities) {
     const { pathname } = new URL(request.url);
+    if (pathname === "/v2/admin/purge-record") return purgeRecord(request, env, publicCities);
+    if (pathname.startsWith(WARM_ROUTE_PREFIX)) return serveWarmQuestion(request, env, ctx, publicCities);
     if (isDownloadPath(pathname)) return serveDownload(request, env, ctx);
     const basemap = /^\/v2\/([a-z0-9][a-z0-9_-]{0,63})\/basemap\/([a-zA-Z0-9_-]+\.pmtiles)$/.exec(pathname);
     if (pathname.startsWith("/v2/") && !basemap) return serveQuestion(request, env, ctx, publicCities);
