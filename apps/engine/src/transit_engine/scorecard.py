@@ -313,6 +313,7 @@ def vehicle_counts(
     filters: str,
     arguments: list[object],
     hour: int | None,
+    hour_range: tuple[int, int] | None = None,
 ) -> tuple[dict[str, int], list[str]]:
     direction = "t.direction_id" if trips else "NULL::INTEGER"
     join = (
@@ -330,14 +331,29 @@ def vehicle_counts(
     )
     tie_breaker = ", filename" if len(paths) > 1 else ""
     reading = "true"
-    hour_args: list[object] = []
+    weight_args: list[object] = []
+    reading_args: list[object] = []
     if hour is not None:
         weight = vehicle_hour_weight_sql(
             LOCAL_HOUR.format("hour_start"),
             LOCAL_HOUR_BUCKET.format("captured_at_utc"),
         )
         reading = f"(weight > 0 OR {LOCAL_HOUR.format('captured_at_utc')} = ?)"
-        hour_args = [hour, hour]
+        weight_args = [hour]
+        reading_args = [hour]
+    elif hour_range is not None:
+        start, end = hour_range
+        joiner = "AND" if start < end else "OR"
+        segment_hour = LOCAL_HOUR.format("hour_start")
+        captured_hour = LOCAL_HOUR.format("captured_at_utc")
+        weight = vehicle_hour_weight_sql(
+            segment_hour,
+            LOCAL_HOUR_BUCKET.format("captured_at_utc"),
+            predicate=f"(({segment_hour}) >= ? {joiner} ({segment_hour}) < ?)",
+        )
+        reading = f"(weight > 0 OR (({captured_hour}) >= ? {joiner} ({captured_hour}) < ?))"
+        weight_args = [start, end]
+        reading_args = [start, end]
     fields = ", ".join(
         f"coalesce(sum(weight) FILTER ({published}), 0)" for published in VEHICLE_FIELDS.values()
     )
@@ -374,9 +390,9 @@ def vehicle_counts(
             city,
             versions,
             *([trips] if trips else []),
-            *hour_args[:1],
+            *weight_args,
             *arguments,
-            *hour_args[1:],
+            *reading_args,
         ],
     ).fetchone()
     assert row is not None
