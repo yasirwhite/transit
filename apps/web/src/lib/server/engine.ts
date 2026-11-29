@@ -346,7 +346,8 @@ export function getRanking(kind: RankingAnswer['kind'], period: EnginePeriod) {
 	return recordQuery(overviewRankingQuestion(kind, period), rankingAnswer, period.visitorIp);
 }
 
-const recordCounts = z.record(z.string(), z.number().nullable().catch(null));
+const numericRecordCount = z.number().nullable().catch(null);
+const recordCounts = z.record(z.string(), numericRecordCount);
 const translatedMessage = z.object({ en: z.string().nullable(), fr: z.string().nullable() });
 const recordStateName = engineState.or(z.literal('not_published'));
 const waitingStateName = recordStateName.or(z.literal('no_frequent_periods'));
@@ -360,6 +361,7 @@ const recordCell = recordState.extend({
 		measure_states: z.record(z.string(), waitingStateName).optional(),
 		excluded: recordCounts.optional(),
 		days_included: z.array(z.iso.date()),
+		timepoint: z.boolean().nullable().optional(),
 		observed_delay_seconds: z.number().nullable().optional(),
 		trip_ids: z.array(z.string()).optional(),
 		/** Set by the Daily report before it keeps its first few notices. */
@@ -442,7 +444,21 @@ const recordMethod = z.object({
 });
 const recordMeasure = recordEnvelope.extend({
 	...recordCell.shape,
-	evidence: evidence.extend(recordCell.shape.evidence.shape),
+	evidence: evidence
+		.extend({
+			...recordCell.shape.evidence.shape,
+			counts: z
+				.object({
+					longest_silent_seconds: numericRecordCount.optional(),
+					longest_silent_date: z.iso.date().nullish().catch(undefined),
+				})
+				.catchall(numericRecordCount),
+		})
+		.transform(({ counts: { longest_silent_date, ...counts }, ...rest }) => ({
+			...rest,
+			counts,
+			...(longest_silent_date === undefined ? {} : { longest_silent_date }),
+		})),
 	info: z.array(recordMethod).optional(),
 });
 const recordSeries = recordEnvelope.extend({

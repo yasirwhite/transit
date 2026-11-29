@@ -8,7 +8,11 @@
 	import { LADDER_CAP } from '../record/recordWaiting.ts';
 	import StateMark from '#lib/features/record/StateMark.svelte';
 	import { choose } from '#lib/features/record/recordText.ts';
-	import { stopLadderChart, chartState } from '#lib/features/record/charts/recordCharts.ts';
+	import {
+		stopLadderChart,
+		chartState,
+		timingPointText,
+	} from '#lib/features/record/charts/recordCharts.ts';
 	import type { RecordSeries } from '#lib/server/engine.ts';
 	import { carryFrameState } from '#lib/site/frameState.ts';
 	import { countedUnit, minuteReading, showAllStops } from '#lib/site/presenter.ts';
@@ -24,6 +28,7 @@
 		headsigns,
 		stopNames,
 		stopCodes,
+		stopTimepoints,
 		pinned,
 		city,
 		table,
@@ -34,6 +39,7 @@
 		headsigns: Record<number, string>;
 		stopNames: Record<string, string>;
 		stopCodes: Record<string, string>;
+		stopTimepoints?: Record<string, boolean>;
 		pinned: URL;
 		city: string;
 		table: boolean;
@@ -55,6 +61,7 @@
 		stopLadderChart({ ...series, cells: rows }, title, locale, (id) => ({
 			name: stopNames[id] ? stopDisplayName(stopNames[id]) : id,
 			code: stopCodes[id],
+			timingPoint: stopTimepoints?.[id],
 			href: stopNames[id]
 				? carryFrameState(localizeHref(routeFor({ kind: 'stop', id }), locale, city), pinned)
 				: undefined,
@@ -122,6 +129,7 @@
 		: reading.props.stops}
 	<RecordStopLadder
 		{...reading.props}
+		{locale}
 		stops={shown}
 		max={ladderMax}
 		{threshold}
@@ -163,12 +171,14 @@
 {/if}
 <div id="line-stop-ladder">
 	{#if table}
+		{@const timingPoint = timingPointText(locale)}
 		<LineReadingTable
 			{title}
 			{locale}
 			headers={[reading.props.columns.stop, reading.props.columns.value]}
 			rows={reading.props.stops.map((stop) => ({
 				label: stop.name,
+				detail: stop.timingPoint ? timingPoint : undefined,
 				href: stop.href,
 				values: [stop.valueLabel],
 			}))}
@@ -176,7 +186,7 @@
 	{:else if reading.props.stops.length > short.length && !showAll}
 		<PhoneSwitch wide={fullLadder}>
 			{#snippet narrow()}
-				<RecordStopLadder {...reading.props} stops={short} max={ladderMax} {threshold} />
+				<RecordStopLadder {...reading.props} stops={short} max={ladderMax} {threshold} {locale} />
 				{@render showAllButton()}
 			{/snippet}
 		</PhoneSwitch>
