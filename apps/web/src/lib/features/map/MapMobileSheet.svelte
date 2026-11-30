@@ -1,4 +1,5 @@
 <script lang="ts">
+	import ListIcon from '@lucide/svelte/icons/list';
 	import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal';
 	import { Button } from '@yesid/ui/button';
 	import { Sheet, SheetContent, SheetTitle, type SheetDetent } from '@yesid/ui/sheet';
@@ -72,42 +73,45 @@
 	});
 </script>
 
-<div
-	class="map-mobile-peek"
-	data-slot="map-mobile-peek"
-	{@attach observedSize('clientHeight', onPeekHeight)}
->
-	<Button
-		class="map-in-view-button min-h-11 min-w-0 flex-1 justify-start px-2 text-left"
-		variant="ghost"
-		size="sm"
-		bind:ref={inViewTrigger}
-		data-testid="map-list-button"
-		aria-haspopup="dialog"
-		aria-label={peekReadingFull}
-		wrap
-		onclick={onOpenList}
+<div class="map-mobile-peek-wrap">
+	<div
+		class="map-mobile-peek"
+		data-slot="map-mobile-peek"
+		{@attach observedSize('clientHeight', onPeekHeight)}
 	>
-		<span class="peek-handle" aria-hidden="true"></span>
-		<span class="min-w-0 tabular-nums" aria-hidden="true">
-			<span class="peek-reading-compact">{peekReadingCompact}</span>
-			<span class="peek-reading-full">{peekReadingFull}</span>
-		</span>
-	</Button>
-	<Button
-		variant="ghost"
-		size="sm"
-		class="min-h-11 min-w-11 shrink-0 gap-1 px-2"
-		bind:ref={controlsTrigger}
-		aria-label={tr('Open map controls', 'Ouvrir les options de la carte')}
-		aria-expanded={controlsSheetOpen}
-		aria-haspopup="dialog"
-		data-testid="map-controls-button"
-		onclick={onOpenControls}
-	>
-		<SlidersHorizontalIcon size={18} aria-hidden="true" />
-		<span class="peek-controls-label">{frameCopy[locale].controls}</span>
-	</Button>
+		<Button
+			class="map-in-view-button peek-button min-w-0 flex-1 justify-start gap-1.5 px-3 text-left"
+			variant="outline"
+			size="sm"
+			bind:ref={inViewTrigger}
+			data-testid="map-list-button"
+			aria-expanded={controlsVisible && open}
+			aria-haspopup="dialog"
+			aria-label={peekReadingFull}
+			wrap
+			onclick={onOpenList}
+		>
+			<ListIcon size={17} aria-hidden="true" class="shrink-0" />
+			<span class="min-w-0 tabular-nums" aria-hidden="true">
+				<span class="peek-reading-compact">{peekReadingCompact}</span>
+				<span class="peek-reading-full">{peekReadingFull}</span>
+			</span>
+		</Button>
+		<Button
+			variant="outline"
+			size="sm"
+			class="peek-button shrink-0 gap-1.5 px-3 py-2"
+			bind:ref={controlsTrigger}
+			aria-label={tr('Open map controls', 'Ouvrir les options de la carte')}
+			aria-expanded={controlsSheetOpen}
+			aria-haspopup="dialog"
+			data-testid="map-controls-button"
+			onclick={onOpenControls}
+		>
+			<SlidersHorizontalIcon size={17} aria-hidden="true" class="shrink-0" />
+			<span class="peek-controls-label">{frameCopy[locale].controls}</span>
+		</Button>
+	</div>
 </div>
 
 {#if controlsVisible}
@@ -159,43 +163,75 @@
 {/if}
 
 <style>
-	.map-mobile-peek {
+	.map-mobile-peek-wrap {
 		position: absolute;
 		z-index: 2;
-		inset-inline: 0.75rem;
+		inset-inline: 0;
 		inset-block-end: var(--map-peek-bottom);
+		pointer-events: none;
+		container: map-peek / inline-size;
+	}
+	.map-mobile-peek {
 		inline-size: max-content;
-		max-inline-size: calc(100% - 1.5rem);
+		max-inline-size: calc(100% - min(1.5rem, 24px));
 		margin-inline: auto;
 		display: flex;
-		align-items: center;
-		min-block-size: 3rem;
-		padding-inline: 0.25rem;
+		align-items: stretch;
+		justify-content: center;
+		gap: 0.5rem;
+		pointer-events: none;
+	}
+	.map-mobile-peek :global(.peek-button) {
+		pointer-events: auto;
+		block-size: auto;
+		min-block-size: var(--size-tap-min);
+		min-inline-size: var(--size-tap-min);
+		padding-inline: min(0.75rem, 12px);
 		border: 1px solid var(--border);
 		border-radius: var(--radius-lg);
 		background: var(--card);
+		color: var(--foreground);
 		box-shadow: var(--shadow-card);
 	}
+	.map-mobile-peek :global(.peek-button > svg) {
+		inline-size: 17px;
+		block-size: 17px;
+	}
+	.map-mobile-peek :global(.peek-button:hover),
+	.map-mobile-peek :global(.peek-button:active) {
+		border-color: var(--border);
+		background: var(--muted);
+		color: var(--foreground);
+	}
+	.map-mobile-peek :global(.peek-button[aria-expanded='true']) {
+		border-color: var(--border);
+		background: var(--muted);
+		color: var(--primary);
+	}
+	@media (prefers-reduced-motion: no-preference) {
+		.map-mobile-peek :global(.peek-button:active) {
+			translate: 0 1px;
+		}
+	}
+	.map-mobile-peek :global(.peek-button:focus-visible) {
+		outline: 2px solid var(--primary);
+		outline-offset: 2px;
+	}
 	.peek-controls-label,
-	.peek-handle,
 	.peek-reading-full {
 		display: none;
 	}
-	@media (min-width: 390px) {
-		.peek-controls-label,
-		.peek-handle,
+	@container map-peek (inline-size >= 21.25rem) {
+		.peek-controls-label {
+			display: inline;
+		}
+	}
+	@container map-peek (inline-size >= 24.375rem) {
 		.peek-reading-full {
 			display: inline;
 		}
 		.peek-reading-compact {
 			display: none;
 		}
-	}
-	.peek-handle {
-		inline-size: 1rem;
-		block-size: 0.25rem;
-		flex: none;
-		border-radius: var(--radius-pill);
-		background: var(--muted-foreground);
 	}
 </style>
