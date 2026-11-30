@@ -142,9 +142,9 @@ export function skeletonBlockSize(waiting: RecordWaiting): string | null {
 }
 
 /**
- * A waiting card keeps a foot line under its shape for the words, empty and invisible before
- * 3 s, so the words never cover a bar and the height never changes when they appear. One line
- * of small text; two on a phone, where the busy sentence wraps. RecordPending draws these.
+ * A waiting card keeps a foot line under its shape for the loading words from the first frame,
+ * so the words never cover a bar and the height never changes when they escalate at 3 s. One
+ * line of small text; two on a phone, where the busy sentence wraps. RecordPending draws these.
  */
 export const pendingFootRem = { gap: 0.5, wide: 1.375, phone: 2.75 } as const;
 
@@ -169,7 +169,11 @@ export function pendingBlockSize(waiting: RecordWaiting): { wide: string; phone:
 
 /** Words a waiting card shows under its skeleton, small and muted. */
 export const cardWaitingWords = {
-	/** After 3 s. Before that the shape alone speaks. */
+	/** From the first frame so every waiting card clearly signals active loading. */
+	loading: { en: 'Loading record…', fr: 'Chargement du bilan…' },
+	/** From the first frame on live-data cards. */
+	loadingLive: { en: 'Loading live data…', fr: 'Chargement en direct…' },
+	/** After 3 s. */
 	still: { en: 'Still calculating…', fr: 'Calcul toujours en cours…' },
 	/** The engine said busy: the skeleton stays and the card asks again. */
 	busy: {
@@ -181,7 +185,7 @@ export const cardWaitingWords = {
 /** After this long without an answer a waiting card says it is still calculating. */
 export const STILL_CALCULATING_MS = 3_000;
 
-export type ScreenWaitingStage = 'loading' | 'still' | 'done' | 'live';
+export type ScreenWaitingStage = 'loading' | 'still' | 'done' | 'live' | 'live-still';
 
 /**
  * The one live region of a screen (role="status"): what assistive tech hears while the
@@ -194,6 +198,10 @@ export function screenWaitingWords(
 ): string {
 	const fr = locale === 'fr';
 	if (stage === 'live') return fr ? 'Chargement des données en direct…' : 'Loading live reports…';
+	if (stage === 'live-still')
+		return fr
+			? 'Le chargement des données en direct se poursuit. Chaque carte se remplit dès que ses données arrivent.'
+			: 'Still loading live reports. Each card fills in when its data arrives.';
 	if (stage === 'done') return fr ? 'Le bilan est affiché.' : 'The record is on screen.';
 	const range = period ? dateRange(period, locale) : null;
 	// French ranges read "du 19 au 25 nov. 2026"; a single day needs its own "du".

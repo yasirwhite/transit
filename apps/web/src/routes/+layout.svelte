@@ -100,6 +100,8 @@
 		onNavigate,
 		afterNavigate,
 	});
+	let routeLoading = $state(false);
+	let navigationSeq = 0;
 
 	let { data, children }: { data: LayoutData; children: import('svelte').Snippet } = $props();
 
@@ -339,11 +341,19 @@
 	}
 
 	onMount(() => {
+		const clearLoading = () => {
+			navigationSeq += 1;
+			routeLoading = false;
+		};
+		window.addEventListener('pageshow', clearLoading);
 		// Kit finishes wiring its router after component mount callbacks.
 		const ready = setTimeout(() => {
 			document.documentElement.dataset.hydrated = '';
 		});
-		return () => clearTimeout(ready);
+		return () => {
+			window.removeEventListener('pageshow', clearLoading);
+			clearTimeout(ready);
+		};
 	});
 
 	onMount(() => {
@@ -380,6 +390,8 @@
 
 	afterNavigate(({ from, to, type, shallow }) => {
 		if (shallow && type === 'goto') return;
+		navigationSeq += 1;
+		routeLoading = false;
 		if (!to || type === 'enter' || type === 'popstate') return;
 		if (from?.url.pathname !== to.url.pathname || from.url.hash !== to.url.hash) {
 			resetMainScroll(to.url.hash);
@@ -397,6 +409,8 @@
 			navigation.to &&
 			(navigation.to.url.searchParams.get('provider') ?? data.defaultProviderId) !== data.providerId
 		) {
+			navigationSeq += 1;
+			routeLoading = true;
 			navigation.cancel();
 			location.assign(navigation.to.url.href);
 			return;
@@ -407,9 +421,25 @@
 			toHref: navigation.to?.url.href ?? null,
 		});
 		if (decision.reload && decision.href) {
+			navigationSeq += 1;
+			routeLoading = true;
 			navigation.cancel();
 			location.href = decision.href;
+			return;
 		}
+		if (navigation.willUnload || navigation.type === 'leave' || !navigation.to) return;
+		const changesView =
+			!navigation.from ||
+			navigation.from.url.pathname !== navigation.to.url.pathname ||
+			navigation.from.url.search !== navigation.to.url.search;
+		if (!changesView) return;
+		const seq = ++navigationSeq;
+		routeLoading = true;
+		void navigation.complete
+			?.catch(() => {})
+			.finally(() => {
+				if (navigationSeq === seq) routeLoading = false;
+			});
 	});
 
 	function retryBoot() {
@@ -432,6 +462,7 @@
 
 	<AppShell
 		{navigation}
+		navigating={routeLoading}
 		fullViewport={isFullBleed}
 		{mapCreditHeight}
 		{locale}
