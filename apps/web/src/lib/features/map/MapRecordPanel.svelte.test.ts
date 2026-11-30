@@ -16,7 +16,10 @@ vi.mock('#lib/site/transitDisplayContext.ts', () => ({
 }));
 vi.mock('#lib/providers/repositories/static.ts', () => ({ getRoute: vi.fn() }));
 vi.mock('#lib/providers/repositories/scheduleShapes.ts', () => ({ getMapRoutes: vi.fn() }));
-vi.mock('./recordMapLayers', () => ({ attachRecordMap: vi.fn() }));
+vi.mock('./recordMapLayers', () => ({
+	attachRecordMap: vi.fn(),
+	setRecordMeasuredLinesHidden: vi.fn(),
+}));
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -436,3 +439,440 @@ for (const locale of ['en', 'fr'] as const) {
 		expect(unbadgedRow.querySelector('[data-map-row-code]')).toBeNull();
 	});
 }
+
+it('opens clicked stops and corridors at the top of the panel with direct Record links and Back return', async () => {
+	const stops = [
+		{ id: 's1', code: '51001', name: 'Berri / Sainte-Catherine', lon: -73.56, lat: 45.515 },
+		{ id: 's2', code: '51002', name: 'Saint-Laurent / Sherbrooke', lon: -73.57, lat: 45.512 },
+	];
+	answerWith({
+		measure: 'mean_time_lost',
+		lines: [['24', '51']],
+		from_stop: ['s1'],
+		to_stop: ['s2'],
+		state: [3],
+		sample: [42],
+		value: [120],
+		evidence: { days_not_measured: [] },
+	});
+	const view = render(MapRecordPanelHarness, {
+		props: {
+			...panelProps,
+			layer: 'corridors',
+			locale: 'en',
+			stops,
+			url: new URL(
+				'https://transit.example/map?frameMode=record&mapLayer=corridors&dayType=weekday&timeOfDay=morning',
+			),
+		} as never,
+	});
+	await waitFor(() => expect(view.container.querySelector('[data-map-panel-row]')).not.toBeNull());
+	const onpick = vi.mocked(attachRecordMap).mock.lastCall![2];
+	onpick('[null,"s1","s2"]');
+
+	const detail = await waitFor(() => {
+		const card = view.container.querySelector('[data-slot="record-map-selection"]');
+		expect(card).not.toBeNull();
+		return card!;
+	});
+	// Detail replaces the list at the top of the panel, keeps in-panel search mounted, and preserves filters.
+	expect(view.container.querySelector('[data-slot="map-in-view"]')).toBeNull();
+	expect(view.container.querySelector('label.find input[type="search"]')).not.toBeNull();
+	expect(detail).toHaveTextContent('Berri / Sainte-Catherine → Saint-Laurent / Sherbrooke');
+	expect(detail).toHaveTextContent('2.0 min');
+	const links = [...detail.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+	expect(
+		links.some(
+			(href) =>
+				href?.includes('/lines/24?') &&
+				href.includes('day_type=weekday') &&
+				href.includes('time_band=morning'),
+		),
+	).toBe(true);
+	expect(links.some((href) => href?.includes('/lines/51?'))).toBe(true);
+	expect(links.some((href) => href?.includes('/stop/s1?'))).toBe(true);
+
+	await fireEvent.click(detail.querySelector('[data-map-detail-back]')!);
+	await waitFor(() =>
+		expect(view.container.querySelector('[data-slot="map-in-view"]')).not.toBeNull(),
+	);
+	expect(view.container.querySelector('[data-slot="record-map-selection"]')).toBeNull();
+});
+
+it('shows decoupled Near Me location bar, nearby stops with Record readings, and direct stop Record links', async () => {
+	const stops = [
+		{ id: 's1', code: '51001', name: 'Berri / Sainte-Catherine', lon: -73.56, lat: 45.515 },
+		{ id: 's2', code: '51002', name: 'Saint-Laurent / Sherbrooke', lon: -73.57, lat: 45.512 },
+	];
+	answerWith({
+		measure: 'late',
+		stop: ['s1'],
+		state: [3],
+		sample: [120],
+		value: [312],
+		evidence: { days_not_measured: [] },
+	});
+	const onClearNearby = vi.fn();
+	const view = render(MapRecordPanelHarness, {
+		props: {
+			...panelProps,
+			layer: 'stops',
+			locale: 'en',
+			stops,
+			url: new URL(
+				'https://transit.example/map?frameMode=record&mapLayer=stops&dayType=weekend&timeOfDay=afternoon',
+			),
+			nearOrigin: {
+				lat: 45.515,
+				lon: -73.56,
+				label: '5333 Avenue Casgrain',
+				precision: 'address',
+			},
+			nearbyStops: [
+				{ ...stops[0]!, distanceM: 120 },
+				{ ...stops[1]!, distanceM: 340 },
+			],
+			nearbyDetails: new Map([['s1', 'Lines 24, 55']]),
+			onClearNearby,
+		} as never,
+	});
+	await waitFor(() =>
+		expect(view.container.querySelector('[data-slot="record-near-bar"]')).not.toBeNull(),
+	);
+	expect(view.container.querySelector('[data-slot="record-near-bar"]')).toHaveTextContent(
+		'Near 5333 Avenue Casgrain',
+	);
+	const nearby = view.container.querySelector('[data-slot="map-nearby-stops"]')!;
+	expect(nearby).toHaveTextContent('31.2%');
+	expect(nearby).toHaveTextContent('120 m');
+	const firstLink = nearby.querySelector('a[data-map-row-name]')!.getAttribute('href');
+	expect(firstLink).toContain('/stop/s1?');
+	expect(firstLink).toContain('frameMode=record');
+	expect(firstLink).toContain('day_type=weekend');
+	expect(firstLink).toContain('time_band=afternoon');
+
+	await fireEvent.click(view.container.querySelector('[data-slot="record-near-bar"] button')!);
+	expect(onClearNearby).toHaveBeenCalledOnce();
+});
+
+it('shows map-specific loading label while fetching a Record layer and handles focused stop fallback on corridor layers', async () => {
+	const stops = [
+		{ id: 's1', code: '51001', name: 'Berri / Sainte-Catherine', lon: -73.56, lat: 45.515 },
+	];
+	let resolveRecord!: (response: Response) => void;
+	vi.stubGlobal(
+		'fetch',
+		vi.fn((url: string) =>
+			url.startsWith('/api/corridor-map')
+				? Promise.resolve(new Response(null, { status: 404 }))
+				: new Promise<Response>((resolve) => {
+						resolveRecord = resolve;
+					}),
+		),
+	);
+	const view = render(MapRecordPanelHarness, {
+		props: {
+			...panelProps,
+			layer: 'corridors',
+			locale: 'en',
+			stops,
+		} as never,
+	});
+	expect(view.container.querySelector('[data-slot="map-record-loading"]')).toHaveTextContent(
+		'Loading schedule delay…',
+	);
+	resolveRecord(
+		Response.json({
+			measure: 'mean_time_lost',
+			from_stop: [],
+			to_stop: [],
+			state: [],
+			sample: [],
+			value: [],
+			evidence: { days_not_measured: [] },
+		}),
+	);
+	await waitFor(() =>
+		expect(view.container.querySelector('[data-slot="map-record-loading"]')).toBeNull(),
+	);
+
+	await view.rerender({
+		...panelProps,
+		layer: 'corridors',
+		locale: 'en',
+		stops,
+		focusedStopRequest: { id: 's1', nonce: 1 },
+	} as never);
+	const fallback = await waitFor(() => {
+		const card = view.container.querySelector('[data-slot="record-map-selection"]');
+		expect(card).not.toBeNull();
+		return card!;
+	});
+	expect(fallback).toHaveTextContent('Berri / Sainte-Catherine');
+	expect(fallback.querySelector('a')?.getAttribute('href')).toContain('/stop/s1?');
+});
+
+it('scopes Late stops route fitBounds to active route and direction without leaking opposite-direction stops', async () => {
+	const stops = [
+		{ id: 'r24-0a', name: 'Route 24 Dir 0 A', lon: -73.58, lat: 45.51, routes: ['24'] },
+		{ id: 'r24-0b', name: 'Route 24 Dir 0 B', lon: -73.56, lat: 45.52, routes: ['24'] },
+		{ id: 'r24-1a', name: 'Route 24 Dir 1 Far', lon: -73.42, lat: 45.6, routes: ['24'] },
+		{ id: 'r80-far', name: 'Route 80 Far', lon: -73.95, lat: 45.4, routes: ['80'] },
+	];
+	const requestedUrls: string[] = [];
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async (url: string) => {
+			requestedUrls.push(url);
+			return Response.json({
+				measure: 'late',
+				stop: ['r24-0a'],
+				state: [3],
+				sample: [40],
+				value: [200],
+				evidence: { days_not_measured: [] },
+			});
+		}),
+	);
+	const fitBounds = vi.fn();
+	const map = { getContainer: () => document.createElement('div'), fitBounds };
+	const routeDirections = {
+		24: [
+			{
+				dir: 0,
+				headsign: 'Eastbound',
+				stops: [
+					{ id: 'r24-0a', seq: 1 },
+					{ id: 'r24-0b', seq: 2 },
+				],
+			},
+			{
+				dir: 1,
+				headsign: 'Westbound',
+				stops: [{ id: 'r24-1a', seq: 1 }],
+			},
+		],
+	};
+	const view = render(MapRecordPanelHarness, {
+		props: {
+			...panelProps,
+			map,
+			layer: 'stops',
+			line: '24',
+			lines: ['24'],
+			readings: { direction: 0 },
+			locale: 'en',
+			stops,
+			routeDirections,
+		} as never,
+	});
+	await waitFor(() => expect(fitBounds).toHaveBeenCalledOnce());
+	expect(fitBounds).toHaveBeenCalledWith(
+		[
+			[-73.58, 45.51],
+			[-73.56, 45.52],
+		],
+		expect.objectContaining({ maxZoom: 15, duration: 0 }),
+		{ cameraIntent: 'focus' },
+	);
+	const params = new URL(requestedUrls.at(-1)!, 'https://transit.example').searchParams;
+	expect(params.get('lines')).toBe('["24"]');
+	expect(params.get('direction')).toBe('0');
+	expect(params.has('line')).toBe(false);
+	// Opposite-direction stop r24-1a and other-route stop r80-far must not leak into rendered marks.
+	const drawnIds = vi
+		.mocked(attachRecordMap)
+		.mock.lastCall![1].features.map((feature) => feature.properties.id);
+	expect(drawnIds).toEqual(['r24-0a', 'r24-0b']);
+	expect(view.container).not.toHaveTextContent('Route 24 Dir 1 Far');
+});
+
+it('queries lines and direction on Late stops when recordLine and recordDirection are set without lines[]', async () => {
+	const stops = [
+		{ id: 'r24-0a', name: 'Route 24 Dir 0 A', lon: -73.58, lat: 45.51, routes: ['24'] },
+		{ id: 'r24-1a', name: 'Route 24 Dir 1 A', lon: -73.44, lat: 45.59, routes: ['24'] },
+		{ id: 'r24-1b', name: 'Route 24 Dir 1 B', lon: -73.42, lat: 45.6, routes: ['24'] },
+		{ id: 'r80-far', name: 'Route 80 Far', lon: -73.95, lat: 45.4, routes: ['80'] },
+	];
+	const requestedUrls: string[] = [];
+	vi.stubGlobal(
+		'fetch',
+		vi.fn(async (url: string) => {
+			requestedUrls.push(url);
+			return Response.json({
+				measure: 'late',
+				stop: ['r24-1a', 'r24-1b'],
+				state: [3, 3],
+				sample: [45, 55],
+				value: [210, 340],
+				evidence: { days_not_measured: [] },
+			});
+		}),
+	);
+	const fitBounds = vi.fn();
+	const map = { getContainer: () => document.createElement('div'), fitBounds };
+	const routeDirections = {
+		24: [
+			{ dir: 0, headsign: 'Eastbound', stops: [{ id: 'r24-0a', seq: 1 }] },
+			{
+				dir: 1,
+				headsign: 'Westbound',
+				stops: [
+					{ id: 'r24-1a', seq: 1 },
+					{ id: 'r24-1b', seq: 2 },
+				],
+			},
+		],
+	};
+	const view = render(MapRecordPanelHarness, {
+		props: {
+			...panelProps,
+			map,
+			layer: 'stops',
+			line: '24',
+			lines: [],
+			direction: '1',
+			locale: 'en',
+			stops,
+			routeDirections,
+		} as never,
+	});
+	await waitFor(() => expect(fitBounds).toHaveBeenCalledOnce());
+	const params = new URL(requestedUrls.at(-1)!, 'https://transit.example').searchParams;
+	expect(params.get('lines')).toBe('["24"]');
+	expect(params.get('direction')).toBe('1');
+	expect(params.has('line')).toBe(false);
+	expect(fitBounds).toHaveBeenCalledWith(
+		[
+			[-73.44, 45.59],
+			[-73.42, 45.6],
+		],
+		expect.objectContaining({ maxZoom: 15, duration: 0 }),
+		{ cameraIntent: 'focus' },
+	);
+	const drawnIds = vi
+		.mocked(attachRecordMap)
+		.mock.lastCall![1].features.map((feature) => feature.properties.id);
+	expect(drawnIds).toEqual(['r24-1a', 'r24-1b']);
+	expect(view.container).not.toHaveTextContent('Route 24 Dir 0 A');
+});
+
+it('avoids opposite-direction leak while routeDirections is undefined and upgrades fitBounds once loaded', async () => {
+	const stops = [
+		{ id: 'r24-0a', name: 'Route 24 Dir 0 A', lon: -73.58, lat: 45.51, routes: ['24'] },
+		{ id: 'r24-0b', name: 'Route 24 Dir 0 B', lon: -73.56, lat: 45.52, routes: ['24'] },
+		{ id: 'r24-0c', name: 'Route 24 Dir 0 C', lon: -73.52, lat: 45.54, routes: ['24'] },
+		{ id: 'r24-1a', name: 'Route 24 Dir 1 Far', lon: -73.4, lat: 45.62, routes: ['24'] },
+	];
+	answerWith({
+		measure: 'late',
+		stop: ['r24-0a', 'r24-0b'],
+		state: [3, 3],
+		sample: [40, 50],
+		value: [200, 350],
+		evidence: { days_not_measured: [] },
+	});
+	const fitBounds = vi.fn();
+	const map = { getContainer: () => document.createElement('div'), fitBounds };
+	const baseProps = {
+		...panelProps,
+		map,
+		layer: 'stops',
+		line: '24',
+		lines: ['24'],
+		readings: { direction: 0 },
+		locale: 'en',
+		stops,
+	};
+	const view = render(MapRecordPanelHarness, {
+		props: {
+			...baseProps,
+			routeDirections: undefined,
+		} as never,
+	});
+	await waitFor(() => expect(fitBounds).toHaveBeenCalledTimes(1));
+	// While routeDirections is undefined under an active direction, only answer.stop appears (no dir-1 leak).
+	expect(fitBounds).toHaveBeenLastCalledWith(
+		[
+			[-73.58, 45.51],
+			[-73.56, 45.52],
+		],
+		expect.objectContaining({ maxZoom: 15, duration: 0 }),
+		{ cameraIntent: 'focus' },
+	);
+	expect(
+		vi.mocked(attachRecordMap).mock.lastCall![1].features.map((feature) => feature.properties.id),
+	).toEqual(['r24-0a', 'r24-0b']);
+
+	// Once routeDirections loads, unmeasured same-direction stop r24-0c joins and fitBounds upgrades once.
+	const loadedDirections = {
+		24: [
+			{
+				dir: 0,
+				headsign: 'Eastbound',
+				stops: [
+					{ id: 'r24-0a', seq: 1 },
+					{ id: 'r24-0b', seq: 2 },
+					{ id: 'r24-0c', seq: 3 },
+				],
+			},
+			{
+				dir: 1,
+				headsign: 'Westbound',
+				stops: [{ id: 'r24-1a', seq: 1 }],
+			},
+		],
+	};
+	await view.rerender({
+		...baseProps,
+		routeDirections: loadedDirections,
+	} as never);
+	await waitFor(() => expect(fitBounds).toHaveBeenCalledTimes(2));
+	expect(fitBounds).toHaveBeenLastCalledWith(
+		[
+			[-73.58, 45.51],
+			[-73.52, 45.54],
+		],
+		expect.objectContaining({ maxZoom: 15, duration: 0 }),
+		{ cameraIntent: 'focus' },
+	);
+	expect(
+		vi.mocked(attachRecordMap).mock.lastCall![1].features.map((feature) => feature.properties.id),
+	).toEqual(['r24-0a', 'r24-0b', 'r24-0c']);
+	expect(view.container).not.toHaveTextContent('Route 24 Dir 1 Far');
+});
+
+it('yields zero marks instead of city-wide stops when partial routeDirections omits the active line and answer.stop is empty', async () => {
+	const stops = [
+		{ id: 'r24-a', name: 'Route 24 A', lon: -73.58, lat: 45.51, routes: ['24'] },
+		{ id: 'r80-a', name: 'Route 80 A', lon: -73.95, lat: 45.4, routes: ['80'] },
+	];
+	answerWith({
+		measure: 'late',
+		stop: [],
+		state: [],
+		sample: [],
+		value: [],
+		evidence: { days_not_measured: [] },
+	});
+	const fitBounds = vi.fn();
+	const map = { getContainer: () => document.createElement('div'), fitBounds };
+	const view = render(MapRecordPanelHarness, {
+		props: {
+			...panelProps,
+			map,
+			layer: 'stops',
+			line: '24',
+			lines: ['24'],
+			readings: { direction: 0 },
+			locale: 'en',
+			stops,
+			routeDirections: {
+				80: [{ dir: 0, headsign: 'North', stops: [{ id: 'r80-a', seq: 1 }] }],
+			},
+		} as never,
+	});
+	expect(await view.findByText('No locations are available for this selection.')).toBeVisible();
+	expect(view.container).not.toHaveTextContent('Route 80 A');
+	expect(fitBounds).not.toHaveBeenCalled();
+});

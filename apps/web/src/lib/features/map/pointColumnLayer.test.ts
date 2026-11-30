@@ -7,6 +7,7 @@ import {
 	buildCylinderGeometry,
 	buildPointColumnInstances,
 	pickPointColumnAt,
+	POINT_COLUMN_FRAGMENT_SOURCE,
 	POINT_COLUMN_VERTEX_SOURCE,
 	pointColumnDetailFactor,
 	type PointColumnPickItem,
@@ -153,9 +154,16 @@ describe('pointColumnLayer', () => {
 		expect(pickPointColumnAt(pitchedState, { x: 509, y: 380 }, 12)).toBe('stop-1');
 	});
 
-	it('fades 2D depth bias uniformly with pitch and stores pre-partition severity rank', () => {
+	it('keeps non-zero depth separation across 2D and 3D pitch, widens shaft contrast, and stores pre-partition rank', () => {
 		expect(POINT_COLUMN_VERTEX_SOURCE).toContain(
-			'clip.z -= (1.0 - pitchFactor) * meta.w * 0.001 * clip.w;',
+			'float depthBias = mix(0.002, 0.0005, pitchFactor) * meta.w * clip.w;',
+		);
+		expect(POINT_COLUMN_VERTEX_SOURCE).toContain(
+			'clip.z = max(-clip.w * 0.9999, clip.z - depthBias);',
+		);
+		expect(POINT_COLUMN_VERTEX_SOURCE).toContain('float rankLift = meta.w * heightScale * 0.006;');
+		expect(POINT_COLUMN_FRAGMENT_SOURCE).toContain(
+			'mix(0.8, 0.96, light * mix(0.75, 1.0, vUnitZ))',
 		);
 		expect(POINT_COLUMN_VERTEX_SOURCE).not.toContain('gl_InstanceID');
 		expect(POINT_COLUMN_VERTEX_SOURCE).not.toContain('meta.x <= 0.0');
@@ -185,18 +193,157 @@ describe('pointColumnLayer', () => {
 		expect(rankAt(0)).toBeGreaterThan(rankAt(2));
 	});
 
-	it('aligns waits detail visibility to RECORD_DETAIL_MIN_ZOOM to avoid underlay overlap', () => {
-		expect(pointColumnDetailFactor(12, true)).toBe(0);
-		expect(pointColumnDetailFactor(RECORD_CORRIDOR_BLEND_ZOOM + 0.25, true)).toBe(0);
-		expect(pointColumnDetailFactor(RECORD_DETAIL_MIN_ZOOM - 0.01, true)).toBe(0);
-		expect(pointColumnDetailFactor(RECORD_DETAIL_MIN_ZOOM, true)).toBe(1);
-		expect(pointColumnDetailFactor(14, true)).toBe(1);
+	it('picks the higher-rank column when two equal-fraction columns are co-located in 3D', () => {
+		const zoom = 13;
+		const worldScale = 512 * 2 ** zoom;
+		const heightScale = 60 / worldScale;
+		const matrix = orthoMatrix(1000, 800, zoom, 0.8);
+		const columns: PointColumn[] = [
+			{ id: 'lower-rank', center: [0.3, 0.35], step: 3, height: 120, fraction: 0.5 },
+			{ id: 'higher-rank', center: [0.3, 0.35], step: 3, height: 120, fraction: 0.5 },
+		];
+		const colours = new Map<string, readonly [number, number, number]>(
+			columns.map(({ id }) => [id, [0.8, 0.1, 0.1]]),
+		);
+		const { pickItems } = buildPointColumnInstances(columns, colours);
+		expect(pickItems[1]!.rank).toBeGreaterThan(pickItems[0]!.rank!);
 
-		expect(pointColumnDetailFactor(RECORD_CORRIDOR_BLEND_ZOOM, false)).toBe(0);
+		// Hit the top cap of the co-located 3D columns; higher-rank sits above via rankLift + depthBias.
+		const topScreenY = 400 - 0.5 * 60 * 0.8;
 		expect(
-			pointColumnDetailFactor((RECORD_CORRIDOR_BLEND_ZOOM + RECORD_DETAIL_MIN_ZOOM) / 2, false),
-		).toBeCloseTo(0.5, 6);
-		expect(pointColumnDetailFactor(RECORD_DETAIL_MIN_ZOOM, false)).toBe(1);
+			pickPointColumnAt(
+				{
+					items: pickItems,
+					matrix,
+					width: 1000,
+					height: 800,
+					zoom,
+					waits: false,
+					heightScale,
+					pitchFactor: 1,
+					detail: 1,
+				},
+				{ x: 500, y: topScreenY },
+			),
+		).toBe('higher-rank');
+
+		// Order in items array does not matter: rank still wins even when listed first.
+		expect(
+			pickPointColumnAt(
+				{
+					items: [pickItems[1]!, pickItems[0]!],
+					matrix,
+					width: 1000,
+					height: 800,
+					zoom,
+					waits: false,
+					heightScale,
+					pitchFactor: 1,
+					detail: 1,
+				},
+				{ x: 500, y: topScreenY },
+			),
+		).toBe('higher-rank');
+	});
+
+	it('fades detail visibility smoothly across zoom for both stops and waits without a binary pop-in', () => {
+		const midZoom = (RECORD_CORRIDOR_BLEND_ZOOM + RECORD_DETAIL_MIN_ZOOM) / 2;
+		for (const waits of [false, true]) {
+			expect(pointColumnDetailFactor(12, waits)).toBe(0);
+			expect(pointColumnDetailFactor(RECORD_CORRIDOR_BLEND_ZOOM, waits)).toBe(0);
+			expect(pointColumnDetailFactor(midZoom, waits)).toBeCloseTo(0.5, 6);
+			expect(pointColumnDetailFactor(RECORD_DETAIL_MIN_ZOOM, waits)).toBe(1);
+			expect(pointColumnDetailFactor(14, waits)).toBe(1);
+		}
+	});
+
+	it('enforces explicit WebGL2 depth state during render and restores polygon offset cleanly', () => {
+		let added: CustomLayerInterface | undefined;
+		const map = {
+			isStyleLoaded: () => true,
+			getLayer: () => undefined,
+			addLayer: (layer: CustomLayerInterface) => {
+				added = layer;
+			},
+			removeLayer: vi.fn(),
+			getZoom: () => 13,
+			getPitch: () => 50,
+			getPixelRatio: () => 2,
+			on: vi.fn(),
+			off: vi.fn(),
+		} as unknown as MapLibreMap;
+		const enable = vi.fn();
+		const disable = vi.fn();
+		const depthMask = vi.fn();
+		const depthFunc = vi.fn();
+		const polygonOffset = vi.fn();
+		const gl = {
+			VERTEX_SHADER: 1,
+			FRAGMENT_SHADER: 2,
+			LINK_STATUS: 3,
+			ARRAY_BUFFER: 4,
+			ELEMENT_ARRAY_BUFFER: 5,
+			STATIC_DRAW: 6,
+			FLOAT: 7,
+			CULL_FACE: 8,
+			LEQUAL: 9,
+			TRIANGLES: 10,
+			UNSIGNED_SHORT: 11,
+			DEPTH_TEST: 12,
+			BLEND: 13,
+			POLYGON_OFFSET_FILL: 14,
+			drawingBufferWidth: 1600,
+			drawingBufferHeight: 1200,
+			createProgram: () => ({}),
+			createShader: () => ({}),
+			shaderSource: vi.fn(),
+			compileShader: vi.fn(),
+			attachShader: vi.fn(),
+			deleteShader: vi.fn(),
+			linkProgram: vi.fn(),
+			getProgramParameter: () => true,
+			deleteProgram: vi.fn(),
+			createVertexArray: () => ({}),
+			deleteVertexArray: vi.fn(),
+			bindVertexArray: vi.fn(),
+			createBuffer: () => ({}),
+			deleteBuffer: vi.fn(),
+			bindBuffer: vi.fn(),
+			bufferData: vi.fn(),
+			enableVertexAttribArray: vi.fn(),
+			vertexAttribPointer: vi.fn(),
+			vertexAttribDivisor: vi.fn(),
+			getUniformLocation: (_program: unknown, name: string) => name,
+			useProgram: vi.fn(),
+			uniformMatrix4fv: vi.fn(),
+			uniform1f: vi.fn(),
+			uniform1fv: vi.fn(),
+			uniform3f: vi.fn(),
+			enable,
+			disable,
+			depthMask,
+			depthFunc,
+			polygonOffset,
+			drawElementsInstanced: vi.fn(),
+		} as unknown as WebGL2RenderingContext;
+		const columns: PointColumn[] = [
+			{ id: 's1', center: [0.3, 0.35], step: 2, height: 60, fraction: 0.27 },
+		];
+		const detach = attachPointColumnMesh(map, columns, new Map([['s1', [0.8, 0.2, 0.2]]]), {
+			waits: false,
+			outline: [0, 0, 0],
+		});
+		added!.onAdd!(map, gl);
+		added!.render!(gl, {
+			defaultProjectionData: { mainMatrix: new Float32Array(16) },
+		} as never);
+		expect(enable).toHaveBeenCalledWith(12);
+		expect(depthMask).toHaveBeenCalledWith(true);
+		expect(depthFunc).toHaveBeenCalledWith(9);
+		expect(enable).toHaveBeenCalledWith(14);
+		expect(polygonOffset).toHaveBeenCalledWith(-1, -1);
+		expect(disable).toHaveBeenCalledWith(14);
+		detach();
 	});
 
 	it('returns cleanly from onAdd when WebGL2 VAO or instancing methods are absent', () => {
