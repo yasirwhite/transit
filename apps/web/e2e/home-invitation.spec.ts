@@ -239,7 +239,8 @@ for (const width of [320, 390] as const) {
 		await page.emulateMedia({ reducedMotion: 'no-preference' });
 		await page.setViewportSize({ width, height: 844 });
 		await open(page, 'fr');
-		await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+		await expect(page.getByRole('main').locator('[data-record-pending]')).toHaveCount(0);
+		await revealTo(page, 1.05);
 		await expect.poll(() => progress(page)).toBe(1);
 		expect(await floorHeight(page)).toBe(100);
 		const fit = await page.evaluate(() => ({

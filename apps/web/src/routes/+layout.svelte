@@ -457,7 +457,7 @@
 	{/if}
 </svelte:head>
 
-<SiteRoot lang={locale} family="app" smoothScroll={false}>
+<SiteRoot lang={locale} family="app">
 	<SeoHead {...head} />
 
 	<AppShell
