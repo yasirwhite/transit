@@ -120,14 +120,42 @@ export function createMapRuntime(options: {
 		interactionDisposers = released.pending;
 		interactionsMap = released.pending.length > 0 ? previousMap : null;
 		ownerCleanup.throwCleanupErrors(released.errors, 'Map interaction replacement cleanup failed');
+		let touchPointer = false;
+		const onPointerType = (event: PointerEvent) => {
+			touchPointer = event.pointerType === 'touch' || event.pointerType === 'pen';
+			if (touchPointer) {
+				if (options.selection.setHovered(null)) m.getCanvas().style.cursor = '';
+				options.onhoverpoint?.(null);
+			}
+		};
 		interactionDisposers = ownerCleanup.installCleanupReceipts(
 			() =>
 				installMapInteractions(m, {
 					click: (event) => {
 						const next = pick(m, event);
-						if (next) options.onpick(next);
+						if (next) {
+							options.onpick(next);
+						} else {
+							if (options.selection.setHovered(null)) m.getCanvas().style.cursor = '';
+							options.onhoverpoint?.(null);
+						}
 					},
 					mousemove: (event) => {
+						const original = event.originalEvent as
+							| (Partial<PointerEvent> & {
+									sourceCapabilities?: { firesTouchEvents?: boolean };
+							  })
+							| undefined;
+						if (
+							touchPointer ||
+							original?.pointerType === 'touch' ||
+							original?.pointerType === 'pen' ||
+							original?.sourceCapabilities?.firesTouchEvents
+						) {
+							if (options.selection.setHovered(null)) m.getCanvas().style.cursor = '';
+							options.onhoverpoint?.(null);
+							return;
+						}
 						const next = pick(m, event);
 						if (options.selection.setHovered(next)) {
 							m.getCanvas().style.cursor = next ? 'pointer' : '';
@@ -138,6 +166,8 @@ export function createMapRuntime(options: {
 						if (options.selection.setHovered(null)) m.getCanvas().style.cursor = '';
 						options.onhoverpoint?.(null);
 					},
+					pointerdown: onPointerType,
+					pointermove: onPointerType,
 					movestart: () => {
 						if (options.selection.setHovered(null)) m.getCanvas().style.cursor = '';
 						options.onhoverpoint?.(null);
