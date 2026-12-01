@@ -4,7 +4,7 @@ import { v1Provider } from '#lib/providers/config.ts';
 import { CityCatalogSchema } from '#lib/schemas/providers.ts';
 import type { ApproximateLocation } from '#lib/providers/requestLocation.ts';
 import { scheduleIndexSchema, type ScheduleEdition } from '#lib/search/searchIndex.ts';
-import { query } from './engine.ts';
+import { query } from './engineTransport.ts';
 import { citiesQuestion, scheduleQuestion } from './engineQuestion.ts';
 
 const catalogSchema = CityCatalogSchema.safeExtend({
@@ -33,6 +33,63 @@ const timetables = new Map<
 	}
 >();
 
+function ensureCatalogRead(visitorIp: string | null, waitUntil?: (work: Promise<void>) => void) {
+	if (!catalogRead && Date.now() >= catalogRetryAt) {
+		catalogRead = query(citiesQuestion, catalogSchema, visitorIp)
+			.then((result) => {
+				discoveryFailed = result.kind !== 'answer';
+				if (result.kind !== 'answer') return;
+				catalog = result.answer;
+				for (const city of timetables.keys()) {
+					if (!catalog.providers.some(({ id }) => id === city)) timetables.delete(city);
+				}
+			})
+			.finally(() => {
+				catalogRetryAt = Date.now() + CATALOG_REFRESH_MS;
+				catalogRead = undefined;
+			});
+		waitUntil?.(catalogRead);
+	}
+}
+
+function scheduleRevision(city: string, knownCatalog: Catalog | undefined) {
+	const provider = knownCatalog?.providers.find(({ id }) => id === city);
+	return provider && knownCatalog?.answer_revision && knownCatalog.cleaning_version !== undefined
+		? `${knownCatalog.cleaning_version}/${knownCatalog.answer_revision}/${provider.record_through ?? ''}`
+		: undefined;
+}
+
+function readEdition(
+	city: string,
+	knownCatalog: Catalog | undefined,
+	visitorIp: string | null,
+	waitUntil?: (work: Promise<void>) => void,
+) {
+	const provider = knownCatalog?.providers.find(({ id }) => id === city);
+	const revision = scheduleRevision(city, knownCatalog);
+	const prior = timetables.get(city);
+	const state = prior ?? { edition: null, retryAt: 0 };
+	if (prior?.read) return prior;
+	if (revision && prior && prior.revision === revision && Date.now() < prior.retryAt) {
+		return prior;
+	}
+	if (provider) timetables.set(city, state);
+	state.read = query(scheduleQuestion(city), scheduleIndexSchema, visitorIp)
+		.then((result) => {
+			state.revision = revision;
+			const fresh = result.kind === 'answer' && !result.lastGood && !result.cacheStale;
+			state.retryAt = Date.now() + (fresh && revision ? TIMETABLE_REFRESH_MS : CATALOG_REFRESH_MS);
+			if (result.kind === 'answer' && (fresh || !state.edition)) {
+				state.edition = result.answer.schedule;
+			}
+		})
+		.finally(() => {
+			state.read = undefined;
+		});
+	waitUntil?.(state.read);
+	return state;
+}
+
 export async function withinBootBudget<T>(
 	work: Promise<T>,
 	started: number,
@@ -53,6 +110,55 @@ export async function withinBootBudget<T>(
 	}
 }
 
+export async function cachedCityCatalog(visitorIp?: string | null): Promise<Catalog> {
+	if (catalog && !discoveryFailed && Date.now() < catalogRetryAt) return catalog;
+	const result = await query(citiesQuestion, catalogSchema, visitorIp ?? null);
+	discoveryFailed = result.kind !== 'answer';
+	if (result.kind !== 'answer') throw new Error('Provider catalog unavailable');
+	catalog = result.answer;
+	catalogRetryAt = Date.now() + CATALOG_REFRESH_MS;
+	for (const city of timetables.keys()) {
+		if (!catalog.providers.some(({ id }) => id === city)) timetables.delete(city);
+	}
+	return catalog;
+}
+
+export async function cachedScheduleEdition(
+	city: string,
+	visitorIp?: string | null,
+	signal?: AbortSignal,
+): Promise<ScheduleEdition | null> {
+	if (signal?.aborted) return null;
+	const revision = scheduleRevision(city, catalog);
+	const prior = timetables.get(city);
+	if (
+		revision &&
+		prior &&
+		prior.revision === revision &&
+		prior.edition &&
+		Date.now() < prior.retryAt
+	) {
+		return prior.edition;
+	}
+	const result = await query(
+		scheduleQuestion(city),
+		scheduleIndexSchema,
+		visitorIp ?? null,
+		false,
+		signal,
+	);
+	if (result.kind !== 'answer') return null;
+	const fresh = !result.lastGood && !result.cacheStale;
+	if (revision && fresh) {
+		timetables.set(city, {
+			edition: result.answer.schedule,
+			revision,
+			retryAt: Date.now() + TIMETABLE_REFRESH_MS,
+		});
+	}
+	return result.answer.schedule;
+}
+
 export function readTimetable({
 	url,
 	location,
@@ -67,59 +173,17 @@ export function readTimetable({
 	waitUntil?: (work: Promise<void>) => void;
 }) {
 	const started = performance.now();
-	if (!catalogRead && Date.now() >= catalogRetryAt) {
-		catalogRead = query(citiesQuestion, catalogSchema, visitorIp)
-			.then((result) => {
-				discoveryFailed = result.kind !== 'answer';
-				if (result.kind !== 'answer') return;
-				catalog = result.answer;
-				for (const city of timetables.keys()) {
-					if (!catalog.providers.some(({ id }) => id === city)) timetables.delete(city);
-				}
-			})
-			.finally(() => {
-				catalogRetryAt = Date.now() + CATALOG_REFRESH_MS;
-				catalogRead = undefined;
-			});
-		waitUntil?.(catalogRead);
-	}
+	ensureCatalogRead(visitorIp, waitUntil);
 
 	const lastCatalog = catalog;
 	const likelyCity = lastCatalog
 		? resolveProvider(url, lastCatalog, location).provider.id
 		: v1Provider(url);
 
-	function edition(city: string, knownCatalog: Catalog | undefined) {
-		const provider = knownCatalog?.providers.find(({ id }) => id === city);
-		const revision =
-			provider && knownCatalog?.answer_revision && knownCatalog.cleaning_version !== undefined
-				? `${knownCatalog.cleaning_version}/${knownCatalog.answer_revision}/${provider.record_through ?? ''}`
-				: undefined;
-		const prior = timetables.get(city);
-		const state = prior ?? { edition: null, retryAt: 0 };
-		if (prior?.read) return prior;
-		if (revision && prior && prior.revision === revision && Date.now() < prior.retryAt)
-			return prior;
-		if (provider) timetables.set(city, state);
-		state.read = query(scheduleQuestion(city), scheduleIndexSchema, visitorIp)
-			.then((result) => {
-				state.revision = revision;
-				const fresh = result.kind === 'answer' && !result.lastGood && !result.cacheStale;
-				state.retryAt =
-					Date.now() + (fresh && revision ? TIMETABLE_REFRESH_MS : CATALOG_REFRESH_MS);
-				if (result.kind === 'answer' && (fresh || !state.edition)) {
-					state.edition = result.answer.schedule;
-				}
-			})
-			.finally(() => {
-				state.read = undefined;
-			});
-		waitUntil?.(state.read);
-		return state;
-	}
-
 	// Speculate on the explicit or last-known city while discovery is in flight.
-	const speculative = needsSchedule ? edition(likelyCity, lastCatalog) : undefined;
+	const speculative = needsSchedule
+		? readEdition(likelyCity, lastCatalog, visitorIp, waitUntil)
+		: undefined;
 	const loadCatalog = async () => {
 		if (catalogRead && !catalog) await withinBootBudget(catalogRead, started);
 		if (!catalog || discoveryFailed) throw new Error('Provider catalog unavailable');
@@ -131,7 +195,10 @@ export function readTimetable({
 		lastCatalog,
 		async loadEdition(city: string) {
 			if (!needsSchedule) return null;
-			const state = speculative && city === likelyCity ? speculative : edition(city, catalog);
+			const state =
+				speculative && city === likelyCity
+					? speculative
+					: readEdition(city, catalog, visitorIp, waitUntil);
 			// A first read made alongside discovery can be kept as a fallback for this city.
 			if (catalog?.providers.some(({ id }) => id === city) && !timetables.has(city)) {
 				timetables.set(city, state);

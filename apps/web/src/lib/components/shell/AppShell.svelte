@@ -12,13 +12,16 @@
 	import { clockOnFocus, frameClock } from '#lib/site/frameState.ts';
 	import type { PublicCity, PublicProvider } from '#lib/schemas/providers.ts';
 	import NavPill from './NavPill.svelte';
-	import { aboutRailContext, type AboutRailContext } from './aboutRail.ts';
-	import { frameSurfaceRailContext, type RegisterFrameSurfaceRail } from './frameSurfaceRail.ts';
 	import {
+		aboutRailContext,
+		frameSurfaceRailContext,
+		mapControlsSheetContext,
 		mapControlsVisibilityContext,
+		type AboutRailContext,
+		type MapControlsSheetContext,
+		type RegisterFrameSurfaceRail,
 		type RegisterMapControlsVisibility,
-	} from './mapControlsVisibility.ts';
-	import { mapControlsSheetContext, type MapControlsSheetContext } from './mapControlsSheet.ts';
+	} from './shellContext.ts';
 	import FrameControls, {
 		FrameControlsExtensionContext,
 		type FrameControlsExtension,
@@ -32,7 +35,7 @@
 	import { provideRecordPeriodNotice } from '#lib/site/recordPeriodNoticeContext.ts';
 	import { provideRecordPageStamp } from '#lib/site/recordPageStampContext.ts';
 	import { recordStamp } from '#lib/site/presenter.ts';
-	import { LoadingSpinner, ScrollCue } from '@yesid/ui/dashboard';
+	import { LoadingSpinner } from '@yesid/ui/dashboard';
 	import RecordPatience from '#lib/features/record/RecordPatience.svelte';
 	import RecordCard from '#lib/features/record/RecordCard.svelte';
 	import { cardWaitingWords } from '#lib/features/record/recordWaiting.ts';
@@ -270,7 +273,6 @@
 			{@render rail(context)}
 		{/each}
 	{/if}
-	{#if !fullViewport}<ScrollCue />{/if}
 {/snippet}
 
 {#snippet rail(context: SurfaceRailContext)}

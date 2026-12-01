@@ -5,7 +5,7 @@
 		type AboutFiguresField,
 		type AboutFiguresProps,
 	} from '@yesid/ui/reporting';
-	import { aboutRailContext, type AboutRailContext } from '#lib/components/shell/aboutRail.ts';
+	import { aboutRailContext, type AboutRailContext } from '#lib/components/shell/shellContext.ts';
 
 	let {
 		title,
@@ -30,6 +30,9 @@
 		fields.filter(
 			({ text, link, links, waitingLines }) => text || link || links?.length || waitingLines,
 		),
+	);
+	const isInteractive = $derived(
+		interactive || visibleFields.some(({ link, links }) => Boolean(link || links?.length)),
 	);
 	const railSignature = $derived(
 		visibleFields
@@ -64,7 +67,14 @@
 
 {#snippet railCard()}
 	{#key railSignature}
-		<UiAboutFigures {title} {fields} layout="rail" {compactPrint} {edge} {interactive} />
+		<UiAboutFigures
+			{title}
+			{fields}
+			layout="rail"
+			{compactPrint}
+			{edge}
+			interactive={isInteractive}
+		/>
 	{/key}
 {/snippet}
 
@@ -77,7 +87,7 @@
 			{compact}
 			{compactPrint}
 			{edge}
-			{interactive}
+			interactive={isInteractive}
 			class={className}
 		/>
 	{/if}
