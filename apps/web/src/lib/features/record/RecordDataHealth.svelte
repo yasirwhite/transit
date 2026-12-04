@@ -39,7 +39,7 @@
 	} from '#lib/site/presenter.ts';
 	import type { DateWindow } from '#lib/record/window.ts';
 	import {
-		collectionGaps,
+		collectionGapRows,
 		feedCheckRows,
 		feedCheckSample,
 		minimumNote,
@@ -53,7 +53,7 @@
 		scorecardState,
 		stopEventCoverage,
 		tripCoverageFacts,
-		tripsLeftOutByDay,
+		tripsLeftOutRows,
 		vehicleReportRows,
 		type HealthRow,
 	} from '../health/agencyHealthText.ts';
@@ -415,7 +415,23 @@
 			</FactRow>
 		{/each}
 	</FactList>
-	{#if coverage.gapNote}<p>{coverage.gapNote}</p>{/if}
+	{#if coverage.gapDays.length}
+		<div class="mt-3">
+			<p class="mb-2 text-small text-muted-foreground">
+				{t(
+					'This figure leaves out days with gaps in live data:',
+					'Ce résultat exclut les jours où les données en direct étaient incomplètes\u00a0:',
+				)}
+			</p>
+			<ul
+				class="grid grid-cols-[repeat(auto-fill,minmax(6.5rem,1fr))] gap-x-4 gap-y-1 text-small tabular-nums"
+			>
+				{#each coverage.gapDays as day (day.id)}
+					<li><time datetime={day.id}>{day.label}</time></li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
 {/snippet}
 
 {#snippet reportsBody(answer: ScorecardAnswer)}
@@ -487,18 +503,47 @@
 {/snippet}
 
 {#snippet feedsBody(answer: ScorecardAnswer)}
-	{@const gaps = collectionGaps(answer, locale)}
+	{@const gaps = collectionGapRows(answer, locale)}
 	{#await record?.scorecard.feed_age_at_capture}
 		{@render feedTable(answer)}
 	{:then result}
 		{@render feedTable(answer, result?.kind === 'answer' ? result.answer : undefined)}
 	{/await}
-	{#if gaps}<p class="mt-3">{gaps}</p>{/if}
+	{#if gaps.length}
+		<div class="mt-3">
+			<p class="mb-2 text-small text-muted-foreground">
+				{t('Days with a gap in collection:', 'Jours avec une lacune de collecte\u00a0:')}
+			</p>
+			<FactList>
+				{#each gaps as gap (gap.id)}
+					<FactRow label={gap.label}>
+						<span>{gap.reason}</span>
+					</FactRow>
+				{/each}
+			</FactList>
+		</div>
+	{/if}
 	{#if record}
 		{#await record.deliveryDays then result}
 			{#if result.kind === 'answer'}
-				{@const notes = tripsLeftOutByDay(result.answer, locale)}
-				{#if notes.length}<p class="mt-3">{notes.join(' ')}</p>{/if}
+				{@const leftOut = tripsLeftOutRows(result.answer, locale)}
+				{#if leftOut.length}
+					<div class="mt-3">
+						<p class="mb-2 text-small text-muted-foreground">
+							{t(
+								'Trips left out because live data was interrupted:',
+								'Trajets écartés à cause d’une interruption des données en direct\u00a0:',
+							)}
+						</p>
+						<FactList>
+							{#each leftOut as row (row.id)}
+								<FactRow label={row.label}>
+									<span class="font-semibold tabular-nums">{row.trips}</span>
+								</FactRow>
+							{/each}
+						</FactList>
+					</div>
+				{/if}
 			{/if}
 		{/await}
 	{/if}

@@ -14,6 +14,7 @@ import {
 	frenchAgency,
 } from '#lib/site/presenter.ts';
 import {
+	collectionGapRows,
 	collectionGaps,
 	feedCheckRows,
 	predictionReadings,
@@ -23,6 +24,7 @@ import {
 	stopEventCoverage,
 	tripCoverageFacts,
 	tripsLeftOutByDay,
+	tripsLeftOutRows,
 	vehicleReportRows,
 } from './agencyHealthText.ts';
 import { noticeTotal } from '../alerts/alertCards.ts';
@@ -574,6 +576,16 @@ describe('gaps in collection', () => {
 		checks.evidence.days_not_measured = ['2026-11-24'];
 		checks.evidence.days_not_measured_reasons = { '2026-11-24': 'no_raw_captures' };
 		expect(collectionGaps(checks, locale)).toBe(sentence);
+		expect(collectionGapRows(checks, locale)).toEqual([
+			{
+				id: '2026-11-24',
+				label: locale === 'fr' ? '24 nov.' : '24 Nov',
+				reason:
+					locale === 'fr'
+						? 'Transit n’a collecté aucune donnée source'
+						: 'Transit collected no source data',
+			},
+		]);
 	});
 	it('only makes a claim about gaps when the checks report an affected day', () => {
 		const checks = scorecard('poll_success', {}, {}, {});
@@ -644,6 +656,15 @@ it.each([
 		const tripNotes = tripsLeftOutByDay(delivery, locale);
 		expect(tripNotes).toHaveLength(4);
 		expect(spaces(tripNotes[1])).toBe(trips);
+		const leftOutRows = tripsLeftOutRows(delivery, locale);
+		expect(leftOutRows).toHaveLength(4);
+		expect(leftOutRows[1]).toMatchObject({
+			id: '2026-11-20',
+			label: locale === 'fr' ? '20 nov.' : '20 Nov',
+		});
+		expect(spaces(leftOutRows[1].trips)).toBe(
+			locale === 'fr' ? '1\u00a0061 trajets' : '1,061 trips',
+		);
 		const rows = feedCheckRows(polls, locale, age);
 		expect(spaces(rows.slice(0, 2).map(({ detail }) => detail))).toEqual(stale);
 		expect(rows[2].detail).toBeUndefined();
