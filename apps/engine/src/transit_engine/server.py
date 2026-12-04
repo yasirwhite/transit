@@ -18,6 +18,7 @@ from uuid import uuid4
 import uvicorn
 from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, ASGISendEvent, HTTPScope, Scope
 
+from transit_engine.blocks import block_shifts, block_shifts_csv
 from transit_engine.cancellation import QueryCancellation, check_query, current_query
 from transit_engine.cities import (
     ANSWER_REVISION,
@@ -282,6 +283,47 @@ def without_method_text(answer: dict[str, Any]) -> dict[str, Any]:
     return stripped
 
 
+def _blocks_params(
+    raw: bytes,
+) -> tuple[str, date, str | None, str | None, str | None, Literal["json", "csv"], Language]:
+    allowed = {"city", "date", "block", "vehicle", "line", "format", "lang"}
+    if len(raw) > 4096 or re.search(rb"%(?![a-fA-F0-9]{2})", raw):
+        raise ValueError("invalid query string")
+    fields = parse_qs(
+        raw.decode("ascii"),
+        keep_blank_values=True,
+        strict_parsing=True,
+        errors="strict",
+        max_num_fields=len(allowed),
+    )
+    if not {"city", "date"} <= fields.keys() or not fields.keys() <= allowed or any(
+        len(values) != 1 or not values[0] for values in fields.values()
+    ):
+        raise ValueError("provide city, date and one of block, vehicle or line")
+    params = {name: values[0] for name, values in fields.items()}
+    selectors = [key for key in ("block", "vehicle", "line") if key in params]
+    if len(selectors) != 1:
+        raise ValueError("provide exactly one of block, vehicle or line")
+    for key in selectors:
+        if len(params[key]) > 256:
+            raise ValueError(f"{key} is too long")
+    fmt = params.get("format", "json")
+    if fmt not in ("json", "csv"):
+        raise ValueError("format must be json or csv")
+    lang = params.get("lang", "en")
+    if lang not in ("en", "fr"):
+        raise ValueError("lang must be en or fr")
+    return (
+        params["city"],
+        _date(params["date"]),
+        params.get("block"),
+        params.get("vehicle"),
+        params.get("line"),
+        cast(Literal["json", "csv"], fmt),
+        cast(Language, lang),
+    )
+
+
 def _fleet_supply_params(raw: bytes) -> tuple[str, date, int, Literal["json", "csv"], Language]:
     allowed = {"city", "date", "step", "format", "lang"}
     if len(raw) > 4096 or re.search(rb"%(?![a-fA-F0-9]{2})", raw):
@@ -356,8 +398,6 @@ def _schedule_diff_params(
         "csv" if output == "csv" else "json",
         "fr" if language == "fr" else "en",
     )
-
-
 def _health(raw: bytes) -> tuple[str, date, date]:
     required = {"city", "from", "to"}
     if len(raw) > 4096 or re.search(rb"%(?![a-fA-F0-9]{2})", raw):
@@ -532,6 +572,7 @@ class Engine:
             "/measure",
             "/ranking",
             "/data-health",
+            "/blocks",
             "/fleet-supply",
             "/schedule-diff",
         }:
@@ -552,6 +593,7 @@ class Engine:
             "/measure",
             "/ranking",
             "/data-health",
+            "/blocks",
             "/fleet-supply",
             "/schedule-diff",
             "/cities",
@@ -599,6 +641,9 @@ class Engine:
         require_public_city = (b"x-transit-require-public-city", b"1") in scope["headers"]
         if scope["path"] == "/data-health":
             await self._data_health(scope["query_string"], send)
+            return
+        if scope["path"] == "/blocks":
+            await self._blocks(scope["query_string"], send)
             return
         if scope["path"] == "/fleet-supply":
             await self._fleet_supply(scope["query_string"], send)
@@ -829,6 +874,54 @@ class Engine:
                 days_pending=days_pending,
             )
 
+    async def _blocks(self, raw: bytes, send: ASGISendCallable) -> None:
+        try:
+            city, day, block, vehicle, line, fmt, language = _blocks_params(raw)
+            await asyncio.to_thread(public_declaration, city)
+        except UnicodeError:
+            await respond(send, 400, {"message": "invalid query encoding"})
+            return
+        except ValueError as error:
+            await respond(send, 400, {"message": str(error)})
+            return
+
+        timing = await self.record.admit(send)
+        if timing is None:
+            return
+
+        work = asyncio.create_task(
+            asyncio.to_thread(
+                block_shifts,
+                self.store,
+                city,
+                day,
+                block=block,
+                vehicle=vehicle,
+                line=line,
+            )
+        )
+        work.add_done_callback(self.record.release_when_done)
+        try:
+            answer = await asyncio.shield(work)
+        except ValueError as error:
+            await respond(send, 400, {"message": str(error)}, timing=timing)
+        except Exception as error:
+            LOGGER.error("block shifts failed (%s)", type(error).__name__)
+            await respond(send, 500, {"message": "block shifts failed"}, timing=timing)
+        else:
+            days_pending = int(answer["evidence"]["days_pending"])
+            payload: dict[str, Any] | str = (
+                block_shifts_csv(answer, language) if fmt == "csv" else answer
+            )
+            await respond(
+                send,
+                200,
+                payload,
+                timing=timing,
+                cleaning_version=self.store.cleaning_version,
+                days_pending=days_pending,
+            )
+
     async def _fleet_supply(self, raw: bytes, send: ASGISendCallable) -> None:
         try:
             city, day, step, fmt, language = _fleet_supply_params(raw)
@@ -911,7 +1004,6 @@ class Engine:
                 cleaning_version=self.store.cleaning_version,
                 days_pending=days_pending,
             )
-
 
 def main() -> None:
     store = Store.from_env()

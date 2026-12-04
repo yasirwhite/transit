@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	blocksQuestion,
 	dataHealthQuestion,
 	fleetSupplyQuestion,
 	isHeavyQuestion,
@@ -54,6 +55,21 @@ describe('periodQuestion day_type and time_band cuts', () => {
 		});
 		expect(mapRecordQuestion(cutPeriod).parameters).not.toHaveProperty('day_type');
 		expect(mapRecordQuestion(cutPeriod).parameters).not.toHaveProperty('time_band');
+	});
+
+	it('builds city-scoped /v2/{city}/blocks URLs', () => {
+		expect(
+			questionUrl(
+				blocksQuestion('octranspo', '2026-11-26', { block: 'BLK-1' }),
+				'https://data.yesid.dev',
+			).href,
+		).toBe('https://data.yesid.dev/v2/octranspo/blocks?date=2026-11-26&block=BLK-1');
+		expect(
+			questionUrl(
+				blocksQuestion('stm', '2026-11-26', { vehicle: '4401' }),
+				'https://data.yesid.dev',
+			).href,
+		).toBe('https://data.yesid.dev/v2/stm/blocks?date=2026-11-26&vehicle=4401');
 	});
 
 	it('builds city-scoped /v2/{city}/fleet-supply URLs', () => {

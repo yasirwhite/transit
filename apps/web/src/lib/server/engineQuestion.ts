@@ -158,6 +158,18 @@ export function dataHealthQuestion(period: EnginePeriod) {
 	return periodQuestion(period, '/data-health');
 }
 
+export function blocksQuestion(
+	city: string,
+	date: string,
+	selector: { block?: string; vehicle?: string; line?: string },
+): EngineQuestion {
+	const parameters: Record<string, string> = { date };
+	if (selector.block) parameters.block = selector.block;
+	else if (selector.vehicle) parameters.vehicle = selector.vehicle;
+	else if (selector.line) parameters.line = selector.line;
+	return { ...cityQuestion(city, '/blocks'), parameters };
+}
+
 export function fleetSupplyQuestion(
 	city: string,
 	date: string,

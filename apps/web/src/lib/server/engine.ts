@@ -2,6 +2,7 @@ import type { ZodType } from 'zod';
 import type { CaptureScope } from '#lib/live/captureSnapshot.ts';
 import { scheduleMapSchema, searchIndexSchema } from '#lib/search/searchIndex.ts';
 import {
+	blocksQuestion,
 	cityQuestion,
 	dataHealthQuestion,
 	finderQuestion,
@@ -16,6 +17,7 @@ import {
 	type RecordQuery,
 } from './engineQuestion.ts';
 import {
+	blockShifts,
 	dataHealth,
 	delayDistribution,
 	departureRanking,
@@ -32,6 +34,7 @@ import {
 	scorecardAnswer,
 	vehicleDayBundle,
 	vehicleIndexSchema,
+	type BlockShifts,
 	type DataHealthAnswer,
 	type DelayDistribution,
 	type DepartureRanking,
@@ -64,6 +67,7 @@ import { cachedCityCatalog, cachedScheduleEdition } from './timetable.ts';
 
 export type { EnginePeriod, RecordQuery } from './engineQuestion.ts';
 export type {
+	BlockShifts,
 	DataHealthAnswer,
 	DelayDistribution,
 	DepartureRanking,
@@ -273,6 +277,31 @@ export function getCachedVehicleIndex(
 	const question = cityQuestion(city, '/search-index');
 	question.parameters.cache = 'only';
 	return query(question, vehicleIndexSchema, visitorIp, false, signal);
+}
+
+export function getBlockShifts(
+	city: string,
+	date: string,
+	selector: { block?: string; vehicle?: string; line?: string; visitorIp?: string | null },
+	signal?: AbortSignal,
+) {
+	return recordQuery(blocksQuestion(city, date, selector), blockShifts, selector.visitorIp, signal);
+}
+
+export async function getBlockShiftsCsv(
+	city: string,
+	date: string,
+	lang: 'en' | 'fr',
+	selector: { block?: string; vehicle?: string; line?: string; visitorIp?: string | null },
+	signal?: AbortSignal,
+) {
+	const question = blocksQuestion(city, date, selector);
+	const timeout = AbortSignal.timeout(ENGINE_TIMEOUT_MS);
+	return engineFetch(
+		{ ...question, parameters: { ...question.parameters, format: 'csv', lang } },
+		signal ? AbortSignal.any([timeout, signal]) : timeout,
+		selector.visitorIp,
+	);
 }
 
 export function getFleetSupply(

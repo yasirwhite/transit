@@ -77,9 +77,15 @@ export function classifyFrameRoute(pathname: string) {
 	const path = normalizeRoutePath(pathname);
 	const recordOnly =
 		isRankingPath(path) ||
-		['/lines', '/stops', '/receipt', '/download', '/fleet-supply', '/schedule-changes'].includes(
-			path,
-		);
+		[
+			'/lines',
+			'/stops',
+			'/receipt',
+			'/download',
+			'/blocks',
+			'/fleet-supply',
+			'/schedule-changes',
+		].includes(path);
 	const line = /^\/lines\/[^/]+$/.test(path);
 	const stop = /^\/stop\/[^/]+$/.test(path);
 	const vehicle = path === '/vehicles' || path.startsWith('/vehicle/');
@@ -90,7 +96,10 @@ export function classifyFrameRoute(pathname: string) {
 	const multiDayCutPath =
 		isRankingPath(path) || line || stop || ['/', '/network', '/lines', '/stops'].includes(path);
 	const usesFrameRecord =
-		(recordOnly && path !== '/fleet-supply' && path !== '/schedule-changes') ||
+		(recordOnly &&
+			path !== '/blocks' &&
+			path !== '/fleet-supply' &&
+			path !== '/schedule-changes') ||
 		line ||
 		stop ||
 		departure ||

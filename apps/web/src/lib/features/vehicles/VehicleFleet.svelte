@@ -845,6 +845,10 @@
 									},
 								]
 							: []),
+						{
+							href: href('/blocks'),
+							label: t('Blocks and vehicle shifts', 'Blocs et quarts de véhicules'),
+						},
 					],
 				},
 				{
