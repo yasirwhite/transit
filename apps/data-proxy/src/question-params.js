@@ -21,6 +21,7 @@ export const QUESTION_PARAMS = {
   "live-trips": { required: [], optional: ["line", "stop", "trip"] },
   cities: { required: [], optional: [] },
   "data-health": { required: ["from", "to"], optional: [] },
+  "fleet-supply": { required: ["date"], optional: ["step", "format", "lang"] },
   "schedule-diff": { required: ["before", "after"], optional: ["line", "direction", "format", "lang"] },
   "how-we-measure": { required: [], optional: ["lang"] },
 };
@@ -52,6 +53,7 @@ const VALID = {
   kind: oneOf("line", "stop", "departure", "vehicle", "segment"),
   class: (value) => /^(?:all|(?:[0-9]+|unknown|mixed):(?:night|frequent|regular))$/.test(value),
   limit: (value) => /^[0-9]{1,3}$/.test(value) && Number(value) >= 1 && Number(value) <= 500,
+  step: oneOf("15", "60"),
   format: oneOf("json", "csv"),
   lang: oneOf("en", "fr"),
   view: oneOf("map"),
@@ -66,7 +68,7 @@ export function serviceDate(value) {
 
 export function parseQuestion(url) {
   const catalog = ["/v2/how-we-measure", "/v2/cities"].includes(url.pathname);
-  const match = /^\/v2\/([^/]+)\/(measure|ranking|data-health|schedule-diff|search-index|schedule-index|schedule-map|corridor-map|live|live-trips)$/.exec(url.pathname);
+  const match = /^\/v2\/([^/]+)\/(measure|ranking|data-health|fleet-supply|schedule-diff|search-index|schedule-index|schedule-map|corridor-map|live|live-trips)$/.exec(url.pathname);
   if (!catalog && !match) return null;
 
   const [, city, route] = match ?? [null, null, url.pathname.slice("/v2/".length)];
@@ -101,8 +103,8 @@ export function parseQuestion(url) {
     params.set("lines", JSON.stringify([...new Set(ids)].sort()));
   }
 
-  const start = params.get("from");
-  const end = params.get("to");
+  let start = params.get("from");
+  let end = params.get("to");
   const before = params.get("before");
   const after = params.get("after");
   if (required.includes("to")) {
@@ -113,6 +115,14 @@ export function parseQuestion(url) {
     if (params.has("alert_details") && days > 7) {
       throw new Error("alert_details supports at most 7 service dates");
     }
+  }
+  if (route === "fleet-supply") {
+    const day = params.get("date");
+    if (!Number.isFinite(serviceDate(day))) {
+      throw new Error("provide a valid YYYY-MM-DD date");
+    }
+    start = day;
+    end = day;
   }
   if (route === "schedule-diff") {
     const beforeMs = serviceDate(before);
@@ -191,6 +201,7 @@ export function parseQuestion(url) {
   if (!csv || params.get("lang") === "en") params.delete("lang");
   if (!csv) params.delete("format");
   if (params.get("limit") === "100") params.delete("limit");
+  if (params.get("step") === "60") params.delete("step");
   params.sort();
 
   let scope;

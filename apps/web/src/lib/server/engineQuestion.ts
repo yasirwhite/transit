@@ -158,6 +158,20 @@ export function dataHealthQuestion(period: EnginePeriod) {
 	return periodQuestion(period, '/data-health');
 }
 
+export function fleetSupplyQuestion(
+	city: string,
+	date: string,
+	step: 15 | 60 = 60,
+): EngineQuestion {
+	return {
+		...cityQuestion(city, '/fleet-supply'),
+		parameters: {
+			date,
+			...(step === 15 ? { step: '15' } : {}),
+		},
+	};
+}
+
 export const methodQuestion: EngineQuestion = { path: '/how-we-measure', parameters: {} };
 export const citiesQuestion: EngineQuestion = { path: '/cities', parameters: {} };
 

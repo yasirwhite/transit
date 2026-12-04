@@ -416,6 +416,74 @@ export const dataHealth = z.object({
 	),
 });
 
+export const fleetSupplySlot = z.object({
+	slot: z.string(),
+	start_seconds: count,
+	end_seconds: count,
+	state: z.enum(['measured', 'not_measured']),
+	capture_coverage: z.number(),
+	scheduled_trips_active: z.number().nonnegative(),
+	scheduled_no_live_data: z.number().nonnegative(),
+	vehicles_in_service: z.number().nonnegative().nullable(),
+	vehicles_out_of_service: z.number().nonnegative().nullable(),
+	supply_gap: z.number().nullable(),
+	supply_ratio: z.number().nullable(),
+	trips_cancelled_active: z.number().nonnegative(),
+	trips_missing_active: z.number().nonnegative(),
+});
+
+export const fleetSupply = z.object({
+	city: z.string(),
+	service_date: z.iso.date(),
+	day_type: z.enum(['weekday', 'saturday', 'sunday']),
+	step_minutes: z.union([z.literal(15), z.literal(60)]),
+	state: z.enum(['measured', 'not_measured', 'not_tracked']),
+	state_text: bilingual,
+	reason: z.string().nullable(),
+	day: z.object({
+		service_date: z.iso.date(),
+		day_type: z.enum(['weekday', 'saturday', 'sunday']),
+		cleaning_version: z.string(),
+		status: z.enum(['present', 'missing', 'incomplete', 'not_measured', 'not_tracked']),
+		reason: z.string().nullable(),
+	}),
+	summary: z
+		.object({
+			scheduled_live_trips: count,
+			scheduled_no_live_data_trips: count,
+			trips_ran: count,
+			trips_cancelled: count,
+			trips_missing: count,
+			trips_unconfirmed: count,
+			trips_not_measured: count,
+			trips_capture_gap: count,
+			distinct_vehicles_in_service: count,
+			distinct_vehicles_out_of_service: count,
+			scheduled_hours: z.number().nullable(),
+			observed_vehicle_hours: z.number().nullable(),
+			peak_scheduled_trips: z.number().nonnegative(),
+			peak_scheduled_slot: z.string().nullable(),
+			peak_vehicles_in_service: z.number().nonnegative().nullable(),
+			peak_vehicles_slot: z.string().nullable(),
+			worst_deficit: z.number().nullable(),
+			worst_deficit_slot: z.string().nullable(),
+			measured_slots: count,
+			unmeasured_slots: count,
+			total_slots: count,
+			capture_coverage_share: z.number(),
+		})
+		.nullable(),
+	slots: z.array(fleetSupplySlot),
+	evidence: z.object({
+		cleaning_version: z.string(),
+		method_version: z.string(),
+		min_slot_coverage_share: z.number(),
+		days_pending: count,
+		query_ms: z.number(),
+	}),
+});
+
+export type FleetSupply = z.infer<typeof fleetSupply>;
 export type MethodEntry = z.infer<typeof methodCatalog>[number];
 export type DataHealthAnswer = z.infer<typeof dataHealth>;
 export type TableHealth = z.infer<typeof tableHealth>;
