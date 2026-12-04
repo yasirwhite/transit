@@ -31,12 +31,15 @@ export function cspDirectives(...scriptHashes) {
 		'script-src': [
 			'self',
 			...scriptHashes,
+			'wasm-unsafe-eval',
 			'https://static.cloudflareinsights.com',
 			...(dev ? /** @type {const} */ (['unsafe-eval']) : []),
 		],
 		'connect-src': [
 			'self',
 			'https://data.yesid.dev',
+			'https://cdn.jsdelivr.net',
+			'https://extensions.duckdb.org',
 			'https://cloudflareinsights.com',
 			'https://protomaps.github.io',
 			...(dev ? /** @type {const} */ (['ws:', 'wss:']) : []),
