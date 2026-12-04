@@ -1,4 +1,4 @@
-import { render } from '@testing-library/svelte';
+import { fireEvent, render } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import type { PublicCity } from '#lib/schemas/providers.ts';
 import type { ScheduleDiff } from '#lib/server/engine.ts';
@@ -108,7 +108,7 @@ const measuredNetworkDiff: ScheduleDiff = {
 };
 
 describe('ScheduleChangesScreen', () => {
-	it('renders network diff summary, periods, lines and CSV download link', () => {
+	it('renders network diff summary, periods, lines and CSV download action', async () => {
 		const view = render(ScheduleChangesScreen, {
 			props: {
 				city: 'octranspo',
@@ -118,21 +118,21 @@ describe('ScheduleChangesScreen', () => {
 				line: null,
 				direction: null,
 				diff: { kind: 'answer', answer: measuredNetworkDiff },
-				routes: [{ id: '88', short_name: '88', long_name: 'Baseline' }],
+				routes: [{ id: '88', short: '88', long: 'Baseline' }],
 				locale: 'en',
 			},
 		});
 
 		expect(view.getByRole('heading', { name: /Schedule changes/ })).toBeTruthy();
-		expect(
-			view.getByText('Compare published OC Transpo timetables between any two service dates.'),
-		).toBeTruthy();
+		expect(view.getByText('OC Transpo, Ottawa')).toBeTruthy();
 		expect(
 			view.getByText('Different published GTFS timetable editions on the same day type.'),
 		).toBeTruthy();
-		expect(view.getByText('-80')).toBeTruthy();
-		expect(view.getAllByText('88 · Baseline').length).toBeGreaterThan(0);
-		const csvLink = view.getByRole('link', { name: 'Download CSV' });
+		expect(view.getAllByText('-80').length).toBeGreaterThan(0);
+		expect(view.getAllByText('Baseline').length).toBeGreaterThan(0);
+		expect(view.getAllByText('88').length).toBeGreaterThan(0);
+		await fireEvent.click(view.getByRole('button', { name: 'Download' }));
+		const csvLink = view.getByRole('link', { name: /CSV/i });
 		expect(csvLink.getAttribute('href')).toContain('/schedule-changes/record.csv');
 		expect(csvLink.getAttribute('href')).toContain('before=2026-10-29');
 	});
@@ -167,7 +167,7 @@ describe('ScheduleChangesScreen', () => {
 				line: '88',
 				direction: '0',
 				diff: { kind: 'answer', answer: lineDiff },
-				routes: [{ id: '88', short_name: '88', long_name: 'Baseline' }],
+				routes: [{ id: '88', short: '88', long: 'Baseline' }],
 				routeDirections: { '88': [{ dir: 0, headsign: 'Hurdman' }] },
 				locale: 'en',
 			},
@@ -219,9 +219,7 @@ describe('ScheduleChangesScreen', () => {
 			},
 		});
 
-		expect(
-			view.getByText('Comparez les horaires publiés d’OC Transpo entre deux dates de service.'),
-		).toBeTruthy();
+		expect(view.getByText('OC Transpo, Ottawa')).toBeTruthy();
 		expect(view.getByText('Comparaison indisponible')).toBeTruthy();
 		expect(view.getByText(/pas encore construit/i)).toBeTruthy();
 	});

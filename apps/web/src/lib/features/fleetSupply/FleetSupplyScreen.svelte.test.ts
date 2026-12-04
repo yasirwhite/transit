@@ -128,10 +128,12 @@ describe('FleetSupplyScreen', () => {
 		});
 
 		expect(view.getByRole('heading', { name: /Fleet supply vs\. schedule/ })).toBeTruthy();
-		expect(view.getByText('78')).toBeTruthy();
+		expect(view.getByText('OC Transpo, Ottawa')).toBeTruthy();
+		expect(view.getAllByText('78').length).toBeGreaterThan(0);
 		expect(view.getByText('-7')).toBeTruthy();
 		expect(view.getByText(/1 of 2 time slots fell below 80%/i)).toBeTruthy();
-		const csvLink = view.getByRole('link', { name: 'Download CSV' });
+		await fireEvent.click(view.getByRole('button', { name: 'Download' }));
+		const csvLink = view.getByRole('link', { name: /CSV/i });
 		expect(csvLink.getAttribute('href')).toContain('/fleet-supply/record.csv');
 
 		const toggle = view.getByRole('button', { name: /Table/i });
@@ -159,7 +161,7 @@ describe('FleetSupplyScreen', () => {
 			},
 		});
 
-		expect(view.getByText('Offre de véhicules indisponible')).toBeTruthy();
+		expect(view.getByText('OC Transpo, Ottawa')).toBeTruthy();
 		expect(view.getByText(/identifiants de véhicules stables/i)).toBeTruthy();
 	});
 });
