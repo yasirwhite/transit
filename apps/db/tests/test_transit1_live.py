@@ -807,3 +807,38 @@ def test_linux_service_units_expose_world_readable_capture_state():
     assert "RuntimeDirectoryMode=0755" in capture_unit
     assert "--heartbeat /run/transit-capture-%i/heartbeat.json" in capture_unit
     assert "--capture-state /run/transit-capture-%i/heartbeat.json" in live_unit
+
+
+def test_vehicles_resolve_route_id_and_route_type_from_schedule_when_raw_route_is_unpublished():
+    from transit_ops.live.playback import _vehicles
+
+    manifest = declaration_for("calgary")
+    message = FeedMessage()
+    message.header.gtfs_realtime_version = "2.0"
+    message.header.timestamp = int(NOW.timestamp())
+
+    bus = message.entity.add(id="bus-1").vehicle
+    bus.vehicle.id = "v-bus"
+    bus.trip.trip_id = "trip-bus"
+    bus.position.latitude = 51.045
+    bus.position.longitude = -114.07
+
+    # Even if a stray CTrain (route_type 0) appeared with trip_id only, gap exclusion filters it.
+    lrt = message.entity.add(id="lrt-1").vehicle
+    lrt.vehicle.id = "v-lrt"
+    lrt.trip.trip_id = "trip-lrt"
+    lrt.position.latitude = 51.046
+    lrt.position.longitude = -114.071
+
+    rows = _vehicles(
+        message,
+        NOW,
+        NOW,
+        manifest,
+        route_types={"301": 3, "201": 0},
+        trip_routes={"trip-bus": "301", "trip-lrt": "201"},
+    )
+    assert len(rows) == 1
+    assert rows[0].trip_id == "trip-bus"
+    assert rows[0].route_id == "301"
+    assert rows[0].route_type == 3
