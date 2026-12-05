@@ -32,6 +32,16 @@ from transit_ops.settings import Settings
 
 logger = logging.getLogger(__name__)
 _S3_URL = re.compile(r"s3://([a-z0-9][a-z0-9.-]*)(?:/([a-zA-Z0-9._/-]*))?")
+_DELETABLE_LIVE_BUNDLE = re.compile(
+    r"^(?:[A-Za-z0-9._-]+/)*live/v2/bundles/[a-z0-9][a-z0-9_-]{0,63}/trips\.[a-f0-9]{12}\.bin$"
+)
+
+
+def _validate_deletable_path(storage_path: str) -> None:
+    if "\\" in storage_path or not _DELETABLE_LIVE_BUNDLE.fullmatch(storage_path):
+        raise ValueError(f"Refusing to delete protected storage path: {storage_path!r}")
+    if any(part in {".", ".."} for part in storage_path.split("/")):
+        raise ValueError(f"Refusing to delete invalid storage path: {storage_path!r}")
 
 
 class ObjectAlreadyExists(FileExistsError):
@@ -117,6 +127,10 @@ class BronzeStorage:
         raise NotImplementedError
 
     def exists(self, storage_path: str) -> bool:
+        raise NotImplementedError
+
+    def delete_overwritable(self, storage_path: str) -> None:
+        """Remove an object written with ``put_overwrite``; a missing object is not an error."""
         raise NotImplementedError
 
     def describe_location(self, storage_path: str) -> str:
@@ -255,6 +269,11 @@ class LocalBronzeStorage(BronzeStorage):
 
     def exists(self, storage_path: str) -> bool:
         return (self.root / Path(storage_path)).exists()
+
+    def delete_overwritable(self, storage_path: str) -> None:
+        _validate_deletable_path(storage_path)
+        target, _ = self._validated_destination(storage_path)
+        target.unlink(missing_ok=True)
 
     def describe_location(self, storage_path: str) -> str:
         return str(self.root / Path(storage_path))
@@ -458,6 +477,10 @@ class S3BronzeStorage(BronzeStorage):
                 f"{self.describe_location(storage_path)} via endpoint {self.endpoint_url}: {exc}"
             ) from exc
         return True
+
+    def delete_overwritable(self, storage_path: str) -> None:
+        _validate_deletable_path(storage_path)
+        self.client.delete_object(Bucket=self.bucket, Key=storage_path)
 
     def describe_location(self, storage_path: str) -> str:
         return f"s3://{self.bucket}/{storage_path}"

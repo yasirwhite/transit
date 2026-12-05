@@ -14,6 +14,9 @@ fi
 
 root=/opt/transit-live
 current=$root/current
+public=/var/lib/transit-live/public
+unit_dir=/etc/systemd/system
+live_units=(transit-live@.service transit-live-origin.service)
 uv=${TRANSIT_LIVE_UV:-/opt/transit-engine/bin/uv}
 ref=$1
 shift
@@ -43,6 +46,8 @@ fi
 
 release=$(mktemp -d "$root/releases/$commit.XXXXXX")
 next=$root/.current.${release##*/}
+unit_backup=$(mktemp -d)
+units_installed=false
 switch_attempted=false
 running=()
 for city in "$@"; do
@@ -51,10 +56,48 @@ for city in "$@"; do
     running+=("$service")
   fi
 done
+origin_was_active=false
+if systemctl is-active --quiet transit-live-origin.service; then
+  origin_was_active=true
+fi
 
 activate() {
   ln -sfn -- "$1" "$next"
   mv -Tf -- "$next" "$current"
+}
+
+# The publishers write the origin's files under a fixed account; the origin only reads them.
+provision_public_dir() {
+  getent group transit-live >/dev/null || groupadd --system transit-live
+  if ! getent passwd transit-live >/dev/null; then
+    useradd --system --gid transit-live --no-create-home --home-dir /nonexistent \
+      --shell /usr/sbin/nologin transit-live
+  fi
+  install -d -m 0755 /var/lib/transit-live
+  install -d -m 0755 -o transit-live -g transit-live "$public"
+}
+
+install_live_units() {
+  local unit
+  for unit in "${live_units[@]}"; do
+    if [[ -e $unit_dir/$unit ]]; then cp -p -- "$unit_dir/$unit" "$unit_backup/"; fi
+  done
+  units_installed=true
+  install -m 0644 "${live_units[@]/#/$release/apps/db/ops/linux/}" "$unit_dir/"
+  systemctl daemon-reload
+}
+
+restore_live_units() {
+  local unit
+  $units_installed || return 0
+  for unit in "${live_units[@]}"; do
+    if [[ -e $unit_backup/$unit ]]; then
+      cp -p -- "$unit_backup/$unit" "$unit_dir/$unit"
+    else
+      rm -f -- "$unit_dir/$unit"
+    fi
+  done
+  systemctl daemon-reload
 }
 
 prune_releases() {
@@ -119,10 +162,14 @@ cleanup() {
   trap - EXIT
   if (( result == 0 )); then return; fi
   if $switch_attempted; then
+    restore_live_units || echo "Could not restore the previous live units" >&2
     if [[ -n $previous ]]; then
       if activate "$previous"; then
         if (( ${#running[@]} )) && ! systemctl restart "${running[@]}"; then
           echo "Could not restart the previous live publishers" >&2
+        fi
+        if $origin_was_active && ! systemctl restart transit-live-origin.service; then
+          echo "Could not restart the previous live origin" >&2
         fi
       else
         echo "Could not restore the previous live release pointer" >&2
@@ -132,6 +179,7 @@ cleanup() {
     fi
   fi
   rm -f -- "$next"
+  rm -rf -- "$unit_backup"
   echo "Live publisher candidate remains at $release" >&2
   exit "$result"
 }
@@ -147,7 +195,6 @@ UV_PYTHON_INSTALL_DIR="$root/python" UV_LINK_MODE=copy "$uv" sync \
 printf '%s\n' "$commit" >"$release/.revision"
 chmod 0755 "$release"
 
-unit_dir=/etc/systemd/system
 clean_units=(transit-clean-days.service transit-clean-days.timer transit-stretch-days.service)
 update_clean_days=false
 if $enable_clean_days || [[ -e $unit_dir/transit-clean-days.timer ]]; then
@@ -172,11 +219,23 @@ for city in "$@"; do
     --dest "/run/$unit" --once --require-captures
 done
 
+"$release/apps/db/.venv/bin/python" -m transit_ops.live.origin_server --help >/dev/null
+provision_public_dir
+
 switch_attempted=true
 activate "$release"
+install_live_units
 if (( ${#running[@]} )); then systemctl restart "${running[@]}"; fi
+# The origin starts only once its token exists, so it is never exposed without one.
+if [[ -f /etc/transit-live/live-origin.env ]]; then
+  systemctl enable --quiet transit-live-origin.service
+  systemctl restart transit-live-origin.service
+else
+  echo "Live origin not started: /etc/transit-live/live-origin.env is missing" >&2
+fi
 printf 'Installed Transit1 live publisher commit %s\n' "$commit"
 switch_attempted=false
+rm -rf -- "$unit_backup"
 
 if $update_clean_days; then
   install -m 0644 "${clean_units[@]/#/$ops/}" "$unit_dir/"
