@@ -49,10 +49,12 @@ _Text = Annotated[str, Field(min_length=1, pattern=r"\S")]
 _Env = Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]
 _Locale = Literal["en", "fr"]
 _Https = Annotated[HttpUrl, UrlConstraints(allowed_schemes=["https"])]
+_HttpOrHttps = Annotated[HttpUrl, UrlConstraints(allowed_schemes=["http", "https"])]
 _Nonnegative = Annotated[int, Field(strict=True, ge=0)]
 _Positive = Annotated[int, Field(strict=True, gt=0)]
 _GroupName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 _LocalTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+_Endpoint = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]*$", max_length=48)]
 
 
 def _bounds(value: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -123,17 +125,35 @@ class FeedAuth(_Block):
 class FeedDeclaration(_Block):
     family: Literal["schedule", "trip_updates", "vehicle_positions", "alerts", "geometry"]
     format: _Text | None = None
-    url: _Https | None = None
+    url: _HttpOrHttps | None = None
     url_env: _Env | None = None
     auth: FeedAuth | None = None
     every_seconds: Annotated[int, Field(strict=True, gt=0)] | None = None
     phase_seconds: _Nonnegative | None = None
     # Feeds sharing one credential or quota name the same group; see rate_limit_groups.
     rate_limit_group: _GroupName | None = None
+    # Names one of several endpoints of the same family, such as one archive or
+    # realtime URL per mode. Its storage key is the family key plus this suffix.
+    endpoint: _Endpoint | None = None
+    # Plain HTTP only for a public feed whose official host offers nothing else.
+    allow_http: Annotated[bool, Field(strict=True)] = False
+    # The GTFS route types a realtime endpoint publishes when a city splits a family
+    # by mode. Outside those modes' scheduled service the endpoint may fall quiet
+    # without leaving the family's other endpoints uncovered.
+    route_types: list[Annotated[int, Field(strict=True, ge=0, le=1702)]] | None = None
 
     @model_validator(mode="after")
     def check_feed(self) -> Self:
         problems = []
+        if self.url is not None and self.url.scheme != "https" and not self.allow_http:
+            problems.append(("url", "must use https unless allow_http is true"))
+        if self.allow_http and self.auth is not None:
+            problems.append(("allow_http", "cannot be combined with auth"))
+        if self.route_types is not None:
+            if self.family not in ("trip_updates", "vehicle_positions"):
+                problems.append(("route_types", "only realtime trip and vehicle feeds take it"))
+            elif not self.route_types or len(set(self.route_types)) != len(self.route_types):
+                problems.append(("route_types", "must list distinct route types"))
         if self.url is None and self.url_env is None:
             problems.append(("url", "url or url_env is required. There is no default."))
         if self.format is not None and self.family not in KNOWN_FORMATS.get(self.format, ()):
@@ -274,13 +294,20 @@ class Declaration(_Block):
             )
         if len(set(self.feed_languages)) != len(self.feed_languages):
             problems.append(("feed_languages", "language tags must be distinct"))
-        families = [feed.family for feed in self.feeds]
-        if families.count("schedule") != 1:
-            problems.append(
-                ("feeds", "exactly one schedule entry is required. There is no default.")
-            )
-        if len(set(families)) != len(families):
-            problems.append(("feeds", "families must be distinct"))
+        if not any(feed.family == "schedule" for feed in self.feeds):
+            problems.append(("feeds", "a schedule entry is required. There is no default."))
+        keys: list[str] = []
+        for index, feed in enumerate(self.feeds):
+            key = endpoint_key(feed)
+            if key in keys:
+                problems.append(
+                    (
+                        f"feeds.{index}.endpoint",
+                        f"endpoint key {key} is already used; give each feed of one family "
+                        "a distinct endpoint",
+                    )
+                )
+            keys.append(key)
         if self.stage in ("capturing", "public") and (
             self.overrides is None or self.overrides.bounds is None
         ):
@@ -366,6 +393,18 @@ _CADENCES = {
 }
 
 
+def base_endpoint_key(family: str, format_name: str | None) -> str:
+    """The storage key of a family's unnamed endpoint."""
+    resolved = format_name or ("gtfs" if family == "schedule" else "gtfs-rt")
+    return _ENDPOINT_KEYS[family, resolved]
+
+
+def endpoint_key(feed: FeedDeclaration) -> str:
+    """The family key, suffixed with the declared endpoint name when there is one."""
+    base = base_endpoint_key(feed.family, feed.format)
+    return base if feed.endpoint is None else f"{base}_{feed.endpoint}"
+
+
 @dataclass(frozen=True)
 class Feed:
     family: str
@@ -437,7 +476,7 @@ def _resolve_feed(feed: FeedDeclaration, env: Mapping[str, str]) -> Feed:
     return Feed(
         family=feed.family,
         format=format_name,
-        endpoint_key=_ENDPOINT_KEYS[feed.family, format_name],
+        endpoint_key=endpoint_key(feed),
         url=override or (str(feed.url) if feed.url is not None else None),
         auth=feed.auth,
         every_seconds=feed.every_seconds or _CADENCES[feed.family],

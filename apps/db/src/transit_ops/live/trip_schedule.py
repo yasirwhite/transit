@@ -24,13 +24,15 @@ from zoneinfo import ZoneInfo
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from transit_ops.clean_day_inputs import Edition
+from transit_ops.clean_day_inputs import CALENDAR_LOOKBACK_EDITIONS, Edition, resolve_merged
 from transit_ops.clean_days import discover_editions
 from transit_ops.core.models import ProviderManifest
-from transit_ops.gtfs.types import parse_gtfs_date, parse_gtfs_service_time
+from transit_ops.gtfs.rt_identity import RouteIdentity
+from transit_ops.gtfs.types import normalize_route_type, parse_gtfs_date, parse_gtfs_service_time
 from transit_ops.ingestion.storage import BronzeStorage
 from transit_ops.live.models import ScheduleEvidence
 from transit_ops.live.silent_trips import TripSpan
+from transit_ops.providers.schedule_merge import merge_schedule_archives
 
 LOGGER = logging.getLogger(__name__)
 REFRESH = timedelta(minutes=30)
@@ -66,6 +68,7 @@ class DaySchedule:
     trips: dict[str, TripSpan]
     evidence: ScheduleEvidence | None = None
     route_types: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    route_identity: RouteIdentity = field(default_factory=RouteIdentity)
     _conn: sqlite3.Connection | None = field(
         default=None, init=False, repr=False, compare=False, hash=False
     )
@@ -114,10 +117,11 @@ class DaySchedule:
 class Calendar:
     regular: list[tuple[str, date, date, tuple[bool, ...]]]
     exceptions: dict[date, dict[str, bool]]
-    coverage: tuple[date, date]
+    # First and last dates the calendar can run service; None without any.
+    coverage: tuple[date, date] | None
 
     def on(self, day: date) -> set[str] | None:
-        if not self.coverage[0] <= day <= self.coverage[1]:
+        if self.coverage is None or not self.coverage[0] <= day <= self.coverage[1]:
             return None
         active = {
             service
@@ -164,15 +168,22 @@ def _calendar(archive: ZipFile) -> Calendar:
     for row in _archive_rows(archive, "calendar_dates.txt", optional=True):
         day = parse_gtfs_date(row["date"], field_name="date")
         exceptions[day][row["service_id"]] = row["exception_type"] == "1"
-    starts = [row[1] for row in regular] + list(exceptions)
-    ends = [row[2] for row in regular] + list(exceptions)
-    return Calendar(regular, dict(exceptions), (min(starts), max(ends)))
+    # A removal (exception_type 2) never extends the dates the calendar runs.
+    added = [day for day, services in exceptions.items() if any(services.values())]
+    starts = [row[1] for row in regular] + added
+    ends = [row[2] for row in regular] + added
+    coverage = (min(starts), max(ends)) if starts else None
+    return Calendar(regular, dict(exceptions), coverage)
 
 
 def _selected_trips(
     archive: ZipFile, manifest: ProviderManifest, services: set[str]
-) -> tuple[dict[str, ScheduledTrip], Mapping[str, int]]:
-    routes = {r["route_id"]: int(r["route_type"]) for r in _archive_rows(archive, "routes.txt")}
+) -> tuple[dict[str, ScheduledTrip], Mapping[str, int], RouteIdentity]:
+    routes: dict[str, int] = {}
+    aliases = []
+    for row in _archive_rows(archive, "routes.txt"):
+        routes[row["route_id"]] = normalize_route_type(int(row["route_type"]))
+        aliases.append((row["route_id"], (row.get("route_short_name") or "").strip() or None))
     excluded_routes = manifest.realtime.excluded_route_ids(routes)
     selected = {}
     for row in _archive_rows(archive, "trips.txt"):
@@ -193,7 +204,7 @@ def _selected_trips(
         r["trip_id"] in selected for r in _archive_rows(archive, "frequencies.txt", optional=True)
     ):
         raise ValueError("Trip templates do not identify single scheduled journeys")
-    return selected, MappingProxyType(routes)
+    return selected, MappingProxyType(routes), RouteIdentity.from_routes(aliases)
 
 
 def _stop_rows(
@@ -230,7 +241,7 @@ def build_days(
         calendar = _calendar(archive)
         active = {day: calendar.on(day) for day in days}
         services = set().union(*(value for value in active.values() if value is not None))
-        trips, route_types = _selected_trips(archive, manifest, services)
+        trips, route_types, route_identity = _selected_trips(archive, manifest, services)
         with closing(sqlite3.connect(target)) as conn, conn:
             conn.execute(
                 "CREATE TABLE stops (trip TEXT, seq INTEGER, stop TEXT, arrival INTEGER,"
@@ -262,6 +273,7 @@ def build_days(
             target,
             {trip.trip_id: trip for service in value for trip in by_service[service]},
             route_types=route_types,
+            route_identity=route_identity,
         )
         for day, value in active.items()
     }
@@ -286,10 +298,21 @@ class LiveTripSchedule:
         self._pending: Future[dict[date, DaySchedule | None]] | None = None
         self._checked: datetime | None = None
         self._days: dict[date, DaySchedule | None] = {}
+        self._spans: dict[str, tuple[date, date] | None] = {}
 
     def _archive(self, edition: Edition) -> Path:
         path = self.workspace / f"{edition.sha256}.zip"
         if path.exists():
+            return path
+        if edition.parts:
+            parts = [self._archive(part).read_bytes() for part in edition.parts]
+            pending = path.with_name(f"{uuid4().hex}.merge")
+            try:
+                with pending.open("w+b") as output:
+                    merge_schedule_archives(parts, output)
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
             return path
         digest = sha256()
         size = 0
@@ -308,6 +331,47 @@ class LiveTripSchedule:
             raise
         return path
 
+    def _span(self, edition: Edition) -> tuple[date, date] | None:
+        """The edition's calendar span; raises when its archive cannot be read."""
+        if edition.sha256 not in self._spans:
+            with ZipFile(self._archive(edition)) as archive:
+                self._spans[edition.sha256] = _calendar(archive).coverage
+        return self._spans[edition.sha256]
+
+    def _part_span(self, edition: Edition) -> tuple[date, date] | None:
+        try:
+            return self._span(edition)
+        except SCHEDULE_ERRORS:
+            return None
+
+    def _in_force(
+        self, editions: Mapping[date, tuple[Edition, ...]], by_date: list[date], day: date
+    ) -> tuple[date, Edition] | None:
+        """The newest edition on or before ``day`` whose calendar reaches it.
+
+        An edition that does not reach the day, published ahead of its service or
+        expired, gives way to an older one that does, within the lookback; when
+        none does, the newest stays. A merged edition picks each endpoint's
+        archive this way on its own.
+        """
+        listed = [(effective, editions[effective][0]) for effective in by_date if effective <= day]
+        if not listed:
+            return None
+        effective, newest = listed[0]
+        if newest.history:
+            return effective, resolve_merged(newest, day, self._part_span)
+        for examined, (effective, edition) in enumerate(listed[: CALENDAR_LOOKBACK_EDITIONS + 1]):
+            try:
+                span = self._span(edition)
+            except SCHEDULE_ERRORS:
+                if examined == 0:
+                    # An unreadable newest edition is still chosen, and reported, as before.
+                    return effective, edition
+                continue
+            if span is not None and span[0] <= day <= span[1]:
+                return effective, edition
+        return listed[0]
+
     def _load(self, today: date) -> dict[date, DaySchedule | None]:
         editions = discover_editions(self.raw, self.prefix, self.manifest)
         by_date = sorted(editions, reverse=True)
@@ -315,9 +379,9 @@ class LiveTripSchedule:
         build = defaultdict(list)
         for offset in DAY_OFFSETS:
             day = today + timedelta(days=offset)
-            effective = next((candidate for candidate in by_date if candidate <= day), None)
-            if effective is not None:
-                edition = editions[effective][0]
+            choice = self._in_force(editions, by_date, day)
+            if choice is not None:
+                effective, edition = choice
                 selections[day] = (effective, edition)
                 if (edition.sha256, day) not in self._cache:
                     build[edition].append(day)

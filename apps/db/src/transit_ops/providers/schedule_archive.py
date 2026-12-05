@@ -259,6 +259,26 @@ class ArchiveScheduleContext:
         return copy
 
     @cached_property
+    def service_span(self) -> tuple[date, date] | None:
+        """First and last dates the calendar can run service, or None without a calendar."""
+        starts = [row["start_date"] for row in self._calendar]
+        ends = [row["end_date"] for row in self._calendar]
+        added = [row["service_date"] for row in self._calendar_dates if row["exception_type"] == 1]
+        if not starts and not added:
+            return None
+        return min(starts + added), max(ends + added)
+
+    def serves(self, service_date: date) -> bool:
+        """Whether ``service_date`` lies within this edition's calendar."""
+        span = self.service_span
+        return span is not None and span[0] <= service_date <= span[1]
+
+    def service_starts_after(self, service_date: date) -> bool:
+        """Whether this edition was published ahead of service starting after the date."""
+        span = self.service_span
+        return span is not None and span[0] > service_date
+
+    @cached_property
     def corridor_paths(self) -> tuple[CorridorPath, ...]:
         return cut_corridor_paths(self._corridor_patterns, self._shape_paths, self._stops)
 
@@ -300,6 +320,28 @@ class ArchiveScheduleContext:
     def service_day_start(self, service_date: date) -> datetime:
         self.days[service_date]
         return service_day_start(service_date, self.timezone)
+
+
+def archive_service_span(archive_bytes: bytes) -> tuple[date, date] | None:
+    """First and last dates an archive's calendar can run service, read cheaply.
+
+    Regular calendar ranges and added dates (exception_type 1) count; a removal
+    never extends the span. None when the archive has no calendar rows.
+    """
+    starts: list[date] = []
+    ends: list[date] = []
+    with ZipFile(BytesIO(archive_bytes)) as archive:
+        for member in ("calendar.txt", "calendar_dates.txt"):
+            for row in iter_member_rows(archive, member, provider_id="", dataset_version_id=0):
+                if isinstance(row, RowRejection):
+                    raise ValueError(f"Unreadable {member} row {row.row_number}")
+                if member == "calendar.txt":
+                    starts.append(row["start_date"])  # type: ignore[arg-type]
+                    ends.append(row["end_date"])  # type: ignore[arg-type]
+                elif row["exception_type"] == 1:
+                    starts.append(row["service_date"])  # type: ignore[arg-type]
+                    ends.append(row["service_date"])  # type: ignore[arg-type]
+    return (min(starts), max(ends)) if starts else None
 
 
 def _seconds(value: str | None) -> int | None:

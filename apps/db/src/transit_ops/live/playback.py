@@ -10,17 +10,18 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from hashlib import md5, sha256
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from botocore.exceptions import BotoCoreError, ClientError
 from google.transit.gtfs_realtime_pb2 import FeedHeader, FeedMessage
@@ -33,6 +34,8 @@ from transit_ops.clean_day_inputs import (
 )
 from transit_ops.clean_day_realtime import DayCapture, read_capture, vehicle_reading
 from transit_ops.core.models import ProviderManifest
+from transit_ops.gtfs.rt_identity import RouteIdentity, resolve_descriptor
+from transit_ops.gtfs.types import normalize_route_type
 from transit_ops.ingestion.storage import BronzeStorage, LocalBronzeStorage, storage_for_location
 from transit_ops.live.models import (
     UNMEASURED,
@@ -50,7 +53,12 @@ from transit_ops.live.silent_trips import (
 from transit_ops.live.trip_delays import last_prediction_time, reconcile_delays
 from transit_ops.live.trip_instances import LiveTripInstances
 from transit_ops.live.trip_partitions import encode, trip_partitions
-from transit_ops.live.trip_schedule import DAY_OFFSETS, MAX_SERVICE_SECONDS, LiveTripSchedule
+from transit_ops.live.trip_schedule import (
+    DAY_OFFSETS,
+    MAX_SERVICE_SECONDS,
+    DaySchedule,
+    LiveTripSchedule,
+)
 from transit_ops.providers.alert_record import AlertRecord
 from transit_ops.providers.schedule import service_day_start
 
@@ -59,6 +67,8 @@ NAME = re.compile(r"(\d{8}T\d{12}Z)__([a-f0-9]{12})__[^/]+\.(?:pb|json)")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CAPTURE_STATE_FUTURE_SKEW = timedelta(seconds=5)
 MOTION_POLL_SECONDS = 20
+# Captures tried, newest first, when a payload cannot be decoded.
+READ_FALLBACKS = 4
 ALERT_POLL_SECONDS = 60
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 MAX_TRIP_BUNDLE_BYTES = 64 * 1024 * 1024
@@ -71,6 +81,9 @@ BUNDLE_REFRESH_SECONDS = 6 * 3600
 # Refresh local origin published_at_utc before the proxy's 90 s stale check triggers R2 reads.
 LOCAL_HEARTBEAT_SECONDS = 60
 R2_FALLBACK_SECONDS = 300
+# A mode's endpoint counts as running from this long before its first departure,
+# matching the lead a missing trip needs before it is judged.
+IDLE_LEAD_SECONDS = 300
 
 type PublishFn = Callable[[BronzeStorage, str, bytes, str], str]
 
@@ -197,6 +210,80 @@ def _trip_updates(
             )
         )
     return tuple(rows)
+
+
+def combined_feed(feeds: Mapping[str, FeedStatus], family: str) -> FeedStatus | None:
+    """One status for every endpoint of a family: as fresh as its stalest endpoint.
+
+    A family published from several endpoints is complete only when each one is,
+    so the combined capture and source times are the oldest, and a read failure
+    of any endpoint is a failure of the family. When endpoints poll at different
+    cadences, ``fresh_for_seconds`` tracks the earliest member expiry relative
+    to the oldest capture/source timestamp.
+    """
+    members = [feed for feed in feeds.values() if feed.family == family]
+    if len(members) <= 1:
+        return members[0] if members else None
+    captured = [feed.captured_at for feed in members]
+    sources = [feed.source_at or feed.captured_at for feed in members]
+    oldest_captured = None if None in captured else min(captured, key=_utc_key)
+    oldest_source = None if None in sources else min(sources, key=_utc_key)
+    if oldest_captured is not None and oldest_source is not None:
+        cap_expiry = min(
+            _utc_key(feed.captured_at) + timedelta(seconds=feed.fresh_for_seconds)
+            for feed in members
+        )
+        src_expiry = min(
+            _utc_key(feed.source_at or feed.captured_at) + timedelta(seconds=feed.fresh_for_seconds)
+            for feed in members
+        )
+        fresh_for = max(
+            0,
+            min(
+                int((cap_expiry - _utc_key(oldest_captured)).total_seconds()),
+                int((src_expiry - _utc_key(oldest_source)).total_seconds()),
+            ),
+        )
+    else:
+        fresh_for = min(feed.fresh_for_seconds for feed in members)
+    return replace(
+        members[0],
+        captured_at=oldest_captured,
+        source_at=oldest_source,
+        fresh_for_seconds=fresh_for,
+        read_failed=any(feed.read_failed for feed in members),
+        expected_every_seconds=max(
+            feed.expected_every_seconds or 0 for feed in members
+        ) or None,
+        bytes=None
+        if any(feed.bytes is None for feed in members)
+        else sum(feed.bytes or 0 for feed in members),
+    )
+
+
+def _active_trip_feed(feeds: Mapping[str, FeedStatus], idle: set[str]) -> FeedStatus | None:
+    """Combined trip_updates status over non-idle endpoints, falling back if all are idle."""
+    active = {key: feed for key, feed in feeds.items() if key not in idle}
+    return combined_feed(active, "trip_updates") or combined_feed(feeds, "trip_updates")
+
+
+def _utc_key(value: str | None) -> datetime:
+    assert value is not None
+    return datetime.fromisoformat(value)
+
+
+def _captured_by_feed(feeds: Mapping[str, FeedStatus]) -> dict[str, str | None]:
+    """Capture times by family, or by endpoint where a family has several."""
+    movement = {
+        endpoint: feed
+        for endpoint, feed in feeds.items()
+        if feed.family in ("vehicle_positions", "trip_updates")
+    }
+    counts = Counter(feed.family for feed in movement.values())
+    return {
+        (feed.family if counts[feed.family] == 1 else endpoint): feed.captured_at
+        for endpoint, feed in movement.items()
+    }
 
 
 def _public_trip_updates(
@@ -330,19 +417,33 @@ def _latest(
     family: str,
     now: datetime,
 ) -> LooseCapture | None:
+    recent = _recent(raw, prefix, city, endpoint, family, now)
+    return recent[0] if recent else None
+
+
+def _recent(
+    raw: BronzeStorage,
+    prefix: str,
+    city: str,
+    endpoint: str,
+    family: str,
+    now: datetime,
+    limit: int = READ_FALLBACKS,
+) -> list[LooseCapture]:
+    """Up to ``limit`` captures from this or the previous UTC hour, newest first."""
+    found: list[LooseCapture] = []
     for hour in (now, now - timedelta(hours=1)):
         partition = f"{prefix}{city}/{endpoint}/captured_at_utc={hour:%Y-%m-%d}/"
-        latest = None
         for key in raw.list_keys(partition + hour.strftime("%Y%m%dT%H")):
             match = NAME.fullmatch(key.removeprefix(partition))
             if match is None:
                 continue
             captured = datetime.strptime(match[1], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=UTC)
-            if captured <= now and (latest is None or captured > latest.captured):
-                latest = LooseCapture(captured, endpoint, family, key, match[2])
-        if latest is not None:
-            return latest
-    return None
+            if captured <= now:
+                found.append(LooseCapture(captured, endpoint, family, key, match[2]))
+        if len(found) >= limit:
+            break
+    return sorted(found, reverse=True)[:limit]
 
 
 def _publish(
@@ -535,6 +636,34 @@ class LivePublisher:
         self.checked: dict[str, datetime] = {}
         self.failures: set[str] = set()
         self._route_types: Mapping[str, int] = {}
+        # Scheduled trips and routes of the loaded service days, to complete
+        # realtime descriptors that omit a trip_id or carry a route short name.
+        self._scheduled_trips: frozenset[str] = frozenset()
+        self._route_identity = RouteIdentity()
+
+    def use_schedule(self, days: Mapping[date, DaySchedule | None], today: date) -> None:
+        """Adopt the loaded service days' trips and routes for reading captures."""
+        loaded = [day for day in days.values() if day is not None]
+        changed = False
+        if loaded:
+            new_trips = frozenset(trip for day in loaded for trip in day.trips)
+            if new_trips != self._scheduled_trips:
+                self._scheduled_trips = new_trips
+                changed = True
+        today_schedule = days.get(today)
+        if today_schedule is not None and today_schedule.route_types:
+            if (
+                today_schedule.route_types != self._route_types
+                or today_schedule.route_identity != self._route_identity
+            ):
+                self._route_types = today_schedule.route_types
+                self._route_identity = today_schedule.route_identity
+                changed = True
+        if changed:
+            # Re-read the latest captures once under the updated schedule so
+            # route short names and omitted trip ids resolve immediately.
+            self.captures.clear()
+            self.checked.clear()
 
     def _read(self, capture: DayCapture) -> Observation:
         if source := self.alerts.get(capture.feed):
@@ -542,11 +671,29 @@ class LivePublisher:
             if poll.result == "error":
                 raise ValueError("Unreadable alert capture")
             return Observation(
-                capture.captured_at_utc, poll.feed_timestamp_utc, records, len(capture.payload)
+                capture.captured_at_utc,
+                poll.feed_timestamp_utc,
+                self._route_identity.resolve_alerts(records),
+                len(capture.payload),
             )
         poll, message = read_capture(capture, {})
         if message is None or message.header.incrementality == FeedHeader.DIFFERENTIAL:
             raise ValueError("Expected a full realtime capture")
+        for entity in message.entity:
+            if entity.HasField("trip_update"):
+                resolve_descriptor(
+                    entity.trip_update.trip,
+                    entity.id,
+                    self._scheduled_trips.__contains__,
+                    self._route_identity,
+                )
+            elif entity.HasField("vehicle") and entity.vehicle.HasField("trip"):
+                resolve_descriptor(
+                    entity.vehicle.trip,
+                    None,
+                    self._scheduled_trips.__contains__,
+                    self._route_identity,
+                )
         rows: tuple[LiveVehiclePosition, ...] | tuple[LiveTripUpdate, ...] = (
             _vehicles(
                 message,
@@ -562,19 +709,57 @@ class LivePublisher:
             capture.captured_at_utc, poll.feed_timestamp_utc, rows, len(capture.payload)
         )
 
-    def _spool_latest(
+    def _read_recent(
+        self,
+        storage: BronzeStorage,
+        candidates: Iterable[LooseCapture],
+        observed: Observation | None,
+    ) -> Observation | None:
+        """The newest readable capture newer than ``observed``; None when none is newer.
+
+        A payload that cannot be decoded, such as one cut short while it was being
+        replaced, gives way to the capture before it. A single newer unreadable
+        capture falls back quietly to ``observed``; the error is raised only when
+        no prior good capture exists or ``READ_FALLBACKS`` consecutive newer
+        captures fail.
+        """
+        error: Exception | None = None
+        tried: set[str] = set()
+        for capture in candidates:
+            if capture.key in tried:
+                continue
+            if observed is not None and capture.captured <= observed.captured:
+                break
+            if len(tried) >= READ_FALLBACKS:
+                break
+            tried.add(capture.key)
+            try:
+                return self._read(next(read_loose_captures(storage, [capture])))
+            except (OSError, ValueError, OverflowError) as exc:
+                error = exc
+                LOGGER.warning(
+                    "Unreadable capture %s skipped (%s)",
+                    capture.key.rsplit("/", 1)[-1],
+                    type(exc).__name__,
+                )
+        # A newer capture that cannot be read leaves the last good one in use; only
+        # a feed with no good capture, or a run of unreadable ones, is a failure.
+        if error is not None and (observed is None or len(tried) >= READ_FALLBACKS):
+            raise error
+        return None
+
+    def _spool_recent(
         self, city: str, endpoint: str, family: str, now: datetime, max_age: float
-    ) -> tuple[BronzeStorage, LooseCapture] | None:
+    ) -> tuple[BronzeStorage, list[LooseCapture]] | None:
         if self.raw_spool is None or not (self.raw_spool / city / endpoint).is_dir():
             return None
         spool = LocalBronzeStorage(storage_backend="local", root=self.raw_spool)
         try:
-            latest = _latest(spool, "", city, endpoint, family, now)
+            recent = _recent(spool, "", city, endpoint, family, now)
         except OSError:
             return None
-        if latest is None or (now - latest.captured).total_seconds() > max_age:
-            return None
-        return spool, latest
+        fresh = [item for item in recent if (now - item.captured).total_seconds() <= max_age]
+        return (spool, fresh) if fresh else None
 
     def poll(self, now: datetime) -> LiveSnapshot:
         city = self.manifest.provider.provider_id
@@ -596,16 +781,15 @@ class LivePublisher:
                 or (now - self.checked[endpoint]).total_seconds() >= cadence
             ):
                 self.checked[endpoint] = now
-                local = self._spool_latest(
+                local = self._spool_recent(
                     city, endpoint, family, now, max(2 * cadence, fresh_for)
                 )
                 if local is not None:
-                    spool, latest_local = local
+                    spool, recent_local = local
                     try:
-                        if observed is None or latest_local.captured > observed.captured:
-                            observed = self._read(
-                                next(read_loose_captures(spool, [latest_local]))
-                            )
+                        newer = self._read_recent(spool, recent_local, observed)
+                        if newer is not None:
+                            observed = newer
                             self.captures[endpoint] = observed
                         self.failures.discard(endpoint)
                     except (OSError, ValueError, OverflowError) as error:
@@ -637,26 +821,20 @@ class LivePublisher:
                             and pointed.captured < observed.captured
                         ):
                             pointed = None
-                        latest = (
-                            pointed
-                            if pointed is not None
-                            else _latest(self.raw, self.prefix, city, endpoint, family, now)
-                        )
-                        if latest and (observed is None or latest.captured > observed.captured):
-                            try:
-                                observed = self._read(next(read_loose_captures(self.raw, [latest])))
-                            except (OSError, ValueError, OverflowError):
-                                if pointed is None:
-                                    raise
-                                fallback = _latest(
-                                    self.raw, self.prefix, city, endpoint, family, now
-                                )
-                                if fallback is None or fallback.key == pointed.key:
-                                    raise
-                                if observed is None or fallback.captured > observed.captured:
-                                    observed = self._read(
-                                        next(read_loose_captures(self.raw, [fallback]))
-                                    )
+
+                        def candidates(
+                            pointed: LooseCapture | None = pointed,
+                            endpoint: str = endpoint,
+                            family: str = family,
+                        ) -> Iterator[LooseCapture]:
+                            # The worker's pointer saves a listing until it is unreadable.
+                            if pointed is not None:
+                                yield pointed
+                            yield from _recent(self.raw, self.prefix, city, endpoint, family, now)
+
+                        newer = self._read_recent(self.raw, candidates(), observed)
+                        if newer is not None:
+                            observed = newer
                             self.captures[endpoint] = observed
                         self.failures.discard(endpoint)
                     except (OSError, ValueError, OverflowError) as error:
@@ -718,10 +896,13 @@ class LivePublisher:
 
     def inspect_delays(self, now: datetime) -> dict[str, object]:
         started = time.perf_counter()
-        snapshot = self.poll(now)
         coverage: Counter[str] = Counter()
         reporting = TripReporting(self.manifest.provider.live_source_lag_seconds)
         with self._schedule_workspace() as schedule:
+            # Read captures with the schedule's trips and routes already known.
+            self.use_schedule(schedule.at(now, wait=True), now.astimezone(schedule.zone).date())
+            snapshot = self.poll(now)
+            idle: set[str] = set()
             result = _scheduled_snapshot(
                 snapshot,
                 schedule,
@@ -730,10 +911,9 @@ class LivePublisher:
                 manifest=self.manifest,
                 wait=True,
                 coverage=coverage,
+                idle_out=idle,
             )
-            trip_feed = next(
-                (feed for feed in result.feeds.values() if feed.family == "trip_updates"), None
-            )
+            trip_feed = _active_trip_feed(result.feeds, idle)
             updates = result.trip_updates
             positions = result.vehicle_positions
             publication = None
@@ -756,11 +936,7 @@ class LivePublisher:
         return {
             "city": result.city,
             "sampled_at": _iso(now),
-            "captured_at": {
-                feed.family: feed.captured_at
-                for feed in result.feeds.values()
-                if feed.family in ("vehicle_positions", "trip_updates")
-            },
+            "captured_at": _captured_by_feed(result.feeds),
             "vehicles": len(positions),
             "vehicles_with_trip": identified,
             "vehicles_with_delay": with_delay,
@@ -837,6 +1013,11 @@ class LivePublisher:
             failed = False
             try:
                 now = self._clock()
+                if not require_captures:
+                    # Captures are read with the loaded days' trips and routes.
+                    self.use_schedule(
+                        schedule.at(now, wait=once), now.astimezone(schedule.zone).date()
+                    )
                 snapshot = self.poll(now)
                 if require_captures:
                     movement = [
@@ -848,21 +1029,21 @@ class LivePublisher:
                         not feed.captured_at or feed.read_failed for feed in movement
                     ):
                         raise ValueError("No complete movement capture for dry check")
+                idle: set[str] = set()
                 snapshot = (
                     replace(snapshot, silent=UNMEASURED, schedule=None)
                     if require_captures
                     else _scheduled_snapshot(
-                        snapshot, schedule, reporting, now, manifest=self.manifest, wait=once
+                        snapshot,
+                        schedule,
+                        reporting,
+                        now,
+                        manifest=self.manifest,
+                        wait=once,
+                        idle_out=idle,
                     )
                 )
-                if not require_captures:
-                    today_schedule = schedule.at(now).get(now.astimezone(schedule.zone).date())
-                    if today_schedule is not None and today_schedule.route_types:
-                        self._route_types = today_schedule.route_types
-                trip_feed = next(
-                    (feed for feed in snapshot.feeds.values() if feed.family == "trip_updates"),
-                    None,
-                )
+                trip_feed = _active_trip_feed(snapshot.feeds, idle)
                 updates = snapshot.trip_updates
                 if updates is not None and trip_feed is not None and trip_feed.captured_at:
                     updates = _public_trip_updates(updates, trip_feed)
@@ -1000,6 +1181,7 @@ def _scheduled_snapshot(
     manifest: ProviderManifest | None = None,
     wait: bool,
     coverage: Counter[str] | None = None,
+    idle_out: set[str] | None = None,
 ) -> LiveSnapshot:
     vehicles = snapshot.vehicle_positions
     updates = snapshot.trip_updates
@@ -1030,21 +1212,29 @@ def _scheduled_snapshot(
         excluded = manifest.realtime.excluded_route_ids(days[today].route_types)
         if excluded:
             vehicles = tuple(v for v in vehicles if v.route_id not in excluded)
+    # An endpoint whose declared modes have no trip under way now is quiet by design;
+    # its status never holds back the endpoints of modes that are running. Require all
+    # active service days to be loaded before declaring any endpoint idle.
+    idle = (
+        idle_endpoints(manifest, days, schedule.zone, now)
+        if manifest is not None and all(day in days for day in active_days)
+        else set()
+    )
+    if idle_out is not None:
+        idle_out.update(idle)
+    feeds = {key: feed for key, feed in snapshot.feeds.items() if key not in idle}
     positions_captured = min(
         (
             datetime.fromisoformat(feed.captured_at)
-            for feed in snapshot.feeds.values()
+            for feed in feeds.values()
             if feed.family == "vehicle_positions" and feed.captured_at
         ),
         default=now,
     )
-    trip_feed = next(
-        (feed for feed in snapshot.feeds.values() if feed.family == "trip_updates"),
-        None,
-    )
+    trip_members = [feed for feed in feeds.values() if feed.family == "trip_updates"]
     freshness = (
-        trip_feed.fresh_for_seconds + trip_feed.source_lag_seconds
-        if trip_feed is not None and feed_is_fresh(trip_feed, now)
+        max(feed.fresh_for_seconds + feed.source_lag_seconds for feed in trip_members)
+        if trip_members and all(feed_is_fresh(feed, now) for feed in trip_members)
         else 0
     )
     instances = LiveTripInstances({day: item.trips for day, item in days.items()}, schedule.zone)
@@ -1068,7 +1258,7 @@ def _scheduled_snapshot(
             vehicles, updates, days, schedule.zone, now, update_window=0, coverage=coverage
         )
     counts = UNMEASURED
-    filtered_snapshot = replace(snapshot, vehicle_positions=vehicles)
+    filtered_snapshot = replace(snapshot, vehicle_positions=vehicles, feeds=feeds)
     evidence = reporting.observe(filtered_snapshot, now, instances)
     if evidence is not None and all(day in days for day in active_days):
         reports, cancellations = evidence
@@ -1087,6 +1277,36 @@ def _scheduled_snapshot(
         vehicle_positions=projected_vehicles,
         trip_updates=projected_updates,
     )
+
+
+def idle_endpoints(
+    manifest: ProviderManifest,
+    days: Mapping[date, DaySchedule],
+    zone: ZoneInfo,
+    now: datetime,
+) -> set[str]:
+    """Endpoints declaring route types of which no scheduled trip is under way now.
+
+    A trip counts from IDLE_LEAD_SECONDS before its first departure to its last
+    arrival. Endpoints without declared route types are never idle.
+    """
+    declared = {
+        key: frozenset(normalize_route_type(kind) for kind in feed.route_types)
+        for key, feed in manifest.feeds.items()
+        if feed.route_types
+    }
+    if not declared or not days:
+        return set()
+    running: set[int] = set()
+    for day, item in days.items():
+        start = service_day_start(day, zone)
+        elapsed = (now - start).total_seconds()
+        for trip in item.trips.values():
+            if trip.first - IDLE_LEAD_SECONDS <= elapsed <= trip.last:
+                kind = item.route_types.get(trip.route_id)
+                if kind is not None:
+                    running.add(kind)
+    return {key for key, kinds in declared.items() if not kinds & running}
 
 
 def _publish_trip_scopes(

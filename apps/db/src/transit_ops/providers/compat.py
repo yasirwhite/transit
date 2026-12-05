@@ -78,10 +78,11 @@ def _feeds(declaration: Declaration) -> dict[str, object]:
     feeds: dict[str, object] = {}
     for index, feed in enumerate(declaration.feeds):
         format_name = feed.format or ("gtfs" if feed.family == "schedule" else "gtfs-rt")
-        key, source_format, cadence = _FORMATS[feed.family, format_name]
+        base, source_format, cadence = _FORMATS[feed.family, format_name]
+        key = base if feed.endpoint is None else f"{base}_{feed.endpoint}"
         feeds[key] = {
             "endpoint_key": key,
-            "feed_kind": key,
+            "feed_kind": base,
             "source_format": source_format,
             "source_url": feed.url,
             "source_url_env_var": feed.url_env,
@@ -91,6 +92,8 @@ def _feeds(declaration: Declaration) -> dict[str, object]:
             else cadence,
             "refresh_phase_seconds": feed.phase_seconds,
             "rate_limit_group": feed.rate_limit_group,
+            "allow_http": feed.allow_http,
+            "route_types": tuple(feed.route_types) if feed.route_types else None,
             "auth": _auth(feed.auth, declaration.id, index),
         }
     return feeds
