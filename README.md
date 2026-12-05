@@ -13,6 +13,8 @@ estimating it.
 
 Live at [transit.yesid.dev](https://transit.yesid.dev).
 
+![Transit — live bus map: pick a line, see which buses are late right now and when the line runs late](https://raw.githubusercontent.com/yasirwhite/opendemo-media/main/yesid-dev-transit/transit-demo.gif)
+
 ## Stack
 
 | Path | What it does | Built with |
