@@ -165,6 +165,9 @@ def _vehicles(
                 else None,
                 observed_at=_iso(observed),
                 delay=None,
+                route_type=route_types.get(state.route_id)
+                if route_types and state.route_id is not None
+                else None,
             )
         )
     return tuple(rows)
@@ -1269,6 +1272,7 @@ def _scheduled_snapshot(
             reports=reports,
             cancellations=cancellations,
             history=reporting.last_positions,
+            route_types=days[today].route_types,
         )
     return replace(
         snapshot,
