@@ -14,8 +14,18 @@ export function readLinesRecord(scope: EnginePeriod, only?: ReadonlySet<string>)
 	};
 }
 
-export function loadLinesRecord(url: URL, city: string, request: Request, clock: FrameClock) {
-	const { period, day_type, time_band } = parseAnswerFrameState(url.searchParams, clock);
+export function loadLinesRecord(
+	url: URL,
+	city: string,
+	request: Request,
+	clock: FrameClock,
+	routeTypes?: readonly number[],
+) {
+	const { period, day_type, time_band, route_type } = parseAnswerFrameState(
+		url.searchParams,
+		clock,
+		routeTypes,
+	);
 	const visitorIp = request.headers.get('cf-connecting-ip');
 	if (!period) return null;
 	const { punctuality, trips } = readLinesRecord({
@@ -24,12 +34,23 @@ export function loadLinesRecord(url: URL, city: string, request: Request, clock:
 		visitorIp,
 		day_type,
 		time_band,
+		route_type,
 	});
 	return { period, city, punctuality: punctuality!, trips: trips! };
 }
 
-export function loadStopsRecord(url: URL, city: string, request: Request, clock: FrameClock) {
-	const { period, day_type, time_band } = parseAnswerFrameState(url.searchParams, clock);
+export function loadStopsRecord(
+	url: URL,
+	city: string,
+	request: Request,
+	clock: FrameClock,
+	routeTypes?: readonly number[],
+) {
+	const { period, day_type, time_band, route_type } = parseAnswerFrameState(
+		url.searchParams,
+		clock,
+		routeTypes,
+	);
 	const visitorIp = request.headers.get('cf-connecting-ip');
 	return period
 		? {
@@ -37,7 +58,7 @@ export function loadStopsRecord(url: URL, city: string, request: Request, clock:
 				city,
 				punctuality: getFinderSeries(
 					finderQuestions.stops.punctuality,
-					{ ...period, city, visitorIp, day_type, time_band },
+					{ ...period, city, visitorIp, day_type, time_band, route_type },
 					request.signal,
 				),
 			}

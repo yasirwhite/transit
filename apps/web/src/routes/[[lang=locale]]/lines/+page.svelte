@@ -10,11 +10,20 @@
 		type LineSort,
 	} from '#lib/features/lines/linesRecord.ts';
 	import { recoverReadings } from '#lib/features/record/recordRecovery.svelte.ts';
+	import { parseFrameRouteType, resolveCityRouteType } from '#lib/site/frameState.ts';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
 	const locale = getLocale();
 	const url = $derived(new URL(page.shallow?.url.href ?? page.url.href));
+	const routeType = $derived(
+		resolveCityRouteType(parseFrameRouteType(url.searchParams.get('route_type')), data.routeTypes),
+	);
+	const routes = $derived(
+		routeType === undefined
+			? (data.schedule?.routes ?? [])
+			: (data.schedule?.routes ?? []).filter((route) => route.type === routeType),
+	);
 	const sort = $derived(page.shallow ? lineSort(url.searchParams) : data.sort);
 	const readings = recoverReadings(
 		() => data.finderRecord,
@@ -59,7 +68,7 @@
 		{setSort}
 		{setQuery}
 		{record}
-		routes={data.schedule?.routes ?? []}
+		{routes}
 		provider={data.provider}
 	/>
 {/if}

@@ -8,10 +8,11 @@ import type { PageServerLoad } from './$types';
 import { readyAnswers } from '#lib/server/readyAnswers.ts';
 
 export const load: PageServerLoad = async ({ url, parent, request, locals }) => {
-	const { providerId: city, provider, lang, schedule } = await parent();
-	const { mode, period, day_type, time_band } = parseAnswerFrameState(
+	const { providerId: city, provider, lang, schedule, routeTypes } = await parent();
+	const { mode, period, day_type, time_band, route_type } = parseAnswerFrameState(
 		url.searchParams,
 		frameClock(provider),
+		routeTypes,
 	);
 	if (!period) return { mode, record: null };
 
@@ -22,7 +23,12 @@ export const load: PageServerLoad = async ({ url, parent, request, locals }) => 
 			? getScheduleEdition(city, visitorIp)
 			: (locals.overviewSchedule ?? null);
 	const readings = readOverviewRecord(
-		{ ...period, city, visitorIp, ...(mode === 'record' ? { day_type, time_band } : {}) },
+		{
+			...period,
+			city,
+			visitorIp,
+			...(mode === 'record' ? { day_type, time_band, route_type } : {}),
+		},
 		edition,
 	) as Complete<ReturnType<typeof readOverviewRecord>>;
 	return readyAnswers({

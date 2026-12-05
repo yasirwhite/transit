@@ -123,14 +123,23 @@ export function loadVehiclePage(
 	city: string,
 	clock: FrameClock,
 	id?: string,
+	routeTypes?: readonly number[],
 ) {
-	const { mode, period, day_type } = parseAnswerFrameState(url.searchParams, clock);
+	const { mode, period, day_type, route_type } = parseAnswerFrameState(
+		url.searchParams,
+		clock,
+		routeTypes,
+	);
 	const baseScope = period && {
 		...period,
 		city,
 		visitorIp: request.headers.get('cf-connecting-ip'),
 	};
-	const recordScope = baseScope && { ...baseScope, day_type };
+	const recordScope = baseScope && {
+		...baseScope,
+		day_type,
+		...(id === undefined && route_type !== undefined ? { route_type } : {}),
+	};
 	const record = mode === 'record' && recordScope ? readVehicleSections(recordScope, id) : null;
 	const assignments = record?.sections.find(({ section }) => section === 'lines')?.answer;
 	const lineBenchmark =

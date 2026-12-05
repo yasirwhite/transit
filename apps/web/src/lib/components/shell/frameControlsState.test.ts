@@ -237,4 +237,57 @@ describe('frame control state', () => {
 			customHours: undefined,
 		});
 	});
+
+	it('hides the Mode slicer on single-mode cities and shows it on multi-mode eligible screens', () => {
+		const multi = [3, 1];
+		const single = [3];
+		const withModes = (href: string, routeTypes: readonly number[]) =>
+			frameControlsState(new URL(href, 'https://transit.test'), clock(), false, routeTypes);
+
+		for (const href of [
+			'/',
+			'/network?frameMode=record',
+			'/lines',
+			'/stops',
+			'/rankings',
+			'/vehicles?frameMode=record',
+			'/map?frameMode=record&mapLayer=stops',
+		]) {
+			expect(withModes(href, []).showModeCut).toBe(false);
+			expect(withModes(href, single).showModeCut).toBe(false);
+			expect(withModes(href, multi).showModeCut).toBe(true);
+		}
+
+		for (const href of [
+			'/lines/24?frameMode=record',
+			'/stop/S1?frameMode=record',
+			'/vehicle/40061?frameMode=record',
+			'/alerts?frameMode=record',
+			'/status?frameMode=record',
+			'/receipt',
+			'/download',
+			'/?frameMode=live',
+			'/network?frameMode=live',
+			'/map?frameMode=live',
+		]) {
+			expect(withModes(href, multi).showModeCut).toBe(false);
+		}
+
+		expect(
+			frameControlsState(new URL('/lines', 'https://transit.test'), clock(), true, multi)
+				.showModeCut,
+		).toBe(false);
+
+		// Resolves canonical route_type when valid for the city and drops unsupported or single-mode values.
+		expect(withModes('/lines?route_type=1', multi).route_type).toBe(1);
+		expect(withModes('/lines?route_type=1', single).route_type).toBeUndefined();
+		expect(withModes('/lines?route_type=4', multi).route_type).toBeUndefined();
+		expect(withModes('/map?frameMode=record&mapLayer=stops&vehicleType=3', multi).route_type).toBe(
+			3,
+		);
+		expect(
+			withModes('/map?frameMode=record&mapLayer=stops&route_type=1&vehicleType=3', multi)
+				.route_type,
+		).toBe(1);
+	});
 });

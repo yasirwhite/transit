@@ -3,15 +3,18 @@ import { readMapRecordCuts } from '#lib/filters/mapReadings.ts';
 import { dateRange, longDate, recordNoticeDates } from '#lib/site/presenter.ts';
 import {
 	RECORD_START,
+	distinctRouteTypes,
 	frameDateLimit,
 	lineFrameView,
 	mapLayerFor,
 	networkRecordView,
 	parseFrameDayType,
+	parseFrameRouteType,
 	parseFrameState,
 	periodError,
 	receiptFrameParams,
 	recordAnswerPeriod,
+	resolveCityRouteType,
 	stopFrameView,
 	unpublishedRecordDates,
 	type FrameClock,
@@ -21,7 +24,12 @@ import { frameCopy } from './frameCopy.ts';
 
 export { frameCopy };
 
-export function frameControlsState(url: URL, clock: FrameClock, errorPage = false) {
+export function frameControlsState(
+	url: URL,
+	clock: FrameClock,
+	errorPage = false,
+	availableRouteTypes: readonly number[] = [],
+) {
 	const {
 		path,
 		recordOnly,
@@ -56,12 +64,23 @@ export function frameControlsState(url: URL, clock: FrameClock, errorPage = fals
 			path === '/fleet-supply' ||
 			path === '/blocks' ||
 			(mode === 'record' && departure));
+	const routeTypes = distinctRouteTypes(availableRouteTypes.map((type) => ({ type })));
 	const showDayCut = !errorPage && mode === 'record' && (multiDayCutPath || vehicle || map);
 	const showHourCut = !errorPage && mode === 'record' && (multiDayCutPath || map);
+	const modeCutPath = multiDayCutPath && !line && !stop;
+	const showModeCut =
+		!errorPage &&
+		routeTypes.length >= 2 &&
+		mode === 'record' &&
+		(modeCutPath || path === '/vehicles' || map);
 	const mapCuts = map ? readMapRecordCuts(url.searchParams) : undefined;
 	const day_type =
 		parsed.day_type ?? (map ? parseFrameDayType(mapCuts?.dayType ?? null) : undefined);
 	const time_band = parsed.time_band ?? mapCuts?.timeBand;
+	const rawRouteType =
+		parsed.route_type ??
+		(map ? parseFrameRouteType(url.searchParams.get('vehicleType')) : undefined);
+	const route_type = resolveCityRouteType(rawRouteType, routeTypes);
 	const customHours = map && !time_band ? mapCuts?.customHours : undefined;
 	const legacyMapDayType =
 		map && !day_type && (mapCuts?.dayType === 'saturday' || mapCuts?.dayType === 'sunday')
@@ -83,12 +102,15 @@ export function frameControlsState(url: URL, clock: FrameClock, errorPage = fals
 		...parsed,
 		day_type,
 		time_band,
+		route_type,
+		routeTypes,
 		customHours,
 		legacyMapDayType,
 		period,
 		mode,
 		showRail,
 		usesAboutRail,
+		showModeCut,
 		showDayCut,
 		showHourCut,
 		// The map explains each mode itself: Record names what its layer draws. A second line
