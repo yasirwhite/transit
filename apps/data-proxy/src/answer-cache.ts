@@ -6,6 +6,9 @@ export const LAST_GOOD_TTL = 30 * 24 * 60 * 60;
 // Scope shared R2 objects to a cache-only prefix with a matching bucket lifecycle rule.
 export const SHARED_ANSWER_PREFIX = "settled/v1/";
 export const FRESH_UNTIL_HEADER = "x-transit-cache-fresh-until";
+export const DEFAULT_SHARED_CACHE_MIN_ENGINE_MS = 250;
+export const DEFAULT_SHARED_WRITE_BUDGET = 60;
+export const DEFAULT_SHARED_WRITE_WINDOW_MS = 60_000;
 
 const INDEX_REVISION_HEADER = "x-transit-cache-index-revision";
 const MAX_FAILED_REFRESHES = 256;
@@ -15,9 +18,32 @@ export interface FailedRefresh {
   until: number;
 }
 
+export interface WriteBudgetState {
+  windowStart: number;
+  count: number;
+}
+
+interface SerializedErrorResponse {
+  status: number;
+  headers: [string, string][];
+  body: string;
+}
+
+type InFlightResult =
+  | Extract<AnswerResult<string>, { ok: true }>
+  | { ok: false; error: SerializedErrorResponse; failed?: boolean };
+
+interface InFlightVersionedOutcome {
+  result: InFlightResult;
+  fetchResult?: Extract<VersionedFetchResult, { ok: true }>;
+  sharedPersisted: boolean;
+}
+
 export interface RefreshState {
   refreshing: Set<string>;
   failedRefreshes: Map<string, FailedRefresh>;
+  inFlight: Map<string, Promise<InFlightVersionedOutcome>>;
+  writeBudget: WriteBudgetState;
 }
 
 export interface CachePutOptions {
@@ -39,6 +65,9 @@ export interface CreateAnswerCacheOptions {
   waitUntil?: WaitUntil | null;
   now?: () => number;
   refreshState?: RefreshState;
+  minSharedWriteEngineMs?: number;
+  maxSharedWritesPerWindow?: number;
+  sharedWriteWindowMs?: number;
 }
 
 export type SwrFetchResult =
@@ -121,6 +150,8 @@ export interface ReadVersionedOptions {
   edgeOpenTtl?: number;
   kvTtl?: number;
   awaitSharedWrite?: boolean;
+  alwaysPersist?: boolean;
+  signal?: AbortSignal;
   fallbackResponse: () => Response;
   fetch: () => Promise<VersionedFetchResult>;
 }
@@ -142,7 +173,74 @@ export function createRefreshState(): RefreshState {
   return {
     refreshing: new Set(),
     failedRefreshes: new Map(),
+    inFlight: new Map(),
+    writeBudget: { windowStart: 0, count: 0 },
   };
+}
+
+export function parseEngineDurationMs(timing: string | undefined): number | null {
+  if (!timing) return null;
+  const engine = /(?:^|,)\s*engine;dur=([0-9]+(?:\.[0-9]+)?)(?:\s*,|$)/.exec(timing);
+  if (engine) return Number(engine[1]);
+  const upstream = /(?:^|,)\s*upstream;dur=([0-9]+(?:\.[0-9]+)?)(?:\s*,|$)/.exec(timing);
+  if (upstream) return Number(upstream[1]);
+  return null;
+}
+
+async function serializeErrorResponse(response: Response): Promise<SerializedErrorResponse> {
+  const headers: [string, string][] = [];
+  response.headers.forEach((value, name) => {
+    headers.push([name, value]);
+  });
+  let body = "";
+  try {
+    body = await response.text();
+  } catch {}
+  return { status: response.status, headers, body };
+}
+
+function materializeResult(result: InFlightResult): AnswerResult<BodyInit | null> {
+  if (!result.ok) {
+    const { status, headers, body } = result.error;
+    return {
+      ok: false,
+      response: new Response(body, { status, headers }),
+      ...(result.failed !== undefined && { failed: result.failed }),
+    };
+  }
+  return { ...result };
+}
+
+function awaitWithSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (!signal) {
+    return promise.then((value) => ({ aborted: false as const, value }));
+  }
+  if (signal.aborted) {
+    return Promise.resolve({ aborted: true as const });
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      resolve({ aborted: true as const });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false as const, value });
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve({ aborted: true as const });
+        } else {
+          reject(error);
+        }
+      },
+    );
+  });
 }
 
 export function defaultEdgeCache(): EdgeCache | null {
@@ -229,12 +327,38 @@ export function createAnswerCache({
   waitUntil = null,
   now = () => Date.now(),
   refreshState = createRefreshState(),
+  minSharedWriteEngineMs = 0,
+  maxSharedWritesPerWindow = DEFAULT_SHARED_WRITE_BUDGET,
+  sharedWriteWindowMs = DEFAULT_SHARED_WRITE_WINDOW_MS,
 }: CreateAnswerCacheOptions = {}): AnswerCache {
   const schedule = (promise: Promise<unknown>): Promise<unknown> => {
     const handled = Promise.resolve(promise).catch(() => {});
     if (waitUntil) waitUntil(handled);
     return handled;
   };
+
+  function consumeWriteBudget(): boolean {
+    if (maxSharedWritesPerWindow <= 0) return false;
+    if (!Number.isFinite(maxSharedWritesPerWindow)) return true;
+    const current = now();
+    const budget = refreshState.writeBudget;
+    if (current - budget.windowStart >= sharedWriteWindowMs || current < budget.windowStart) {
+      budget.windowStart = current;
+      budget.count = 0;
+    }
+    if (budget.count >= maxSharedWritesPerWindow) return false;
+    budget.count += 1;
+    return true;
+  }
+
+  function shouldPersistShared(timing: string | undefined, alwaysPersist: boolean): boolean {
+    if (alwaysPersist) return true;
+    if (minSharedWriteEngineMs > 0) {
+      const durationMs = parseEngineDurationMs(timing);
+      if (durationMs === null || durationMs < minSharedWriteEngineMs) return false;
+    }
+    return consumeWriteBudget();
+  }
 
   async function safeKvGet(key: string | null | undefined) {
     if (!kvStore || !key) return null;
@@ -358,7 +482,7 @@ export function createAnswerCache({
   async function readLastGood(
     kvKey: string | null | undefined,
     fallbackResponse: () => Response,
-  ): Promise<AnswerResult<BodyInit | null>> {
+  ): Promise<AnswerResult<string>> {
     try {
       const saved = await safeKvGet(kvKey);
       if (saved?.value != null && saved.metadata?.contentType) {
@@ -501,6 +625,60 @@ export function createAnswerCache({
     return refill();
   }
 
+  async function persistSharedAnswer(
+    result: Extract<VersionedFetchResult, { ok: true }>,
+    {
+      reusable,
+      r2Key,
+      kvKey,
+      kvTtl,
+      awaitSharedWrite,
+    }: {
+      reusable: boolean;
+      r2Key: string | null;
+      kvKey: string | null;
+      kvTtl: number;
+      awaitSharedWrite: boolean;
+    },
+  ): Promise<string | undefined> {
+    let timing = result.timing;
+    const settled = Boolean(result.settled);
+    const putKv = (): Promise<void> => kvStore && kvKey
+      ? kvStore.put(kvKey, result.body, {
+        expirationTtl: kvTtl,
+        metadata: { contentType: result.contentType, settled: reusable && settled },
+      }).catch(() => console.warn("Last-good transit answer write failed"))
+      : Promise.resolve();
+
+    if (reusable && r2Store && r2Key && settled) {
+      if (awaitSharedWrite) {
+        let sharedStored = false;
+        try {
+          const started = performance.now();
+          await r2Store.put(r2Key, result.body, { httpMetadata: { contentType: result.contentType } });
+          sharedStored = true;
+          const metric = `store;desc=r2;dur=${(performance.now() - started).toFixed(2)}`;
+          timing = timing ? `${timing}, ${metric}` : metric;
+        } catch {
+          console.warn("Shared transit answer write failed");
+        }
+        if (!sharedStored) schedule(putKv());
+      } else {
+        timing = timing ? `${timing}, store;desc=r2` : "store;desc=r2";
+        schedule(
+          r2Store.put(r2Key, result.body, { httpMetadata: { contentType: result.contentType } })
+            .catch(() => {
+              console.warn("Shared transit answer write failed");
+              return putKv();
+            }),
+        );
+      }
+    } else if (kvStore && kvKey) {
+      schedule(putKv());
+    }
+    return timing;
+  }
+
   async function readVersioned({
     edgeKey = null,
     kvKey = null,
@@ -510,6 +688,8 @@ export function createAnswerCache({
     edgeOpenTtl = OPEN_TTL,
     kvTtl = LAST_GOOD_TTL,
     awaitSharedWrite = false,
+    alwaysPersist = false,
+    signal,
     fallbackResponse,
     fetch: fetchFresh,
   }: ReadVersionedOptions): Promise<AnswerResult<BodyInit | null>> {
@@ -550,63 +730,102 @@ export function createAnswerCache({
     const denied = admit ? await admit() : null;
     if (denied) return { ok: false, response: denied };
 
-    const result = await fetchFresh();
-    if (!result.ok) {
-      if (result.fallback) return readLastGood(kvKey, fallbackResponse);
-      return { ok: false, response: result.response };
-    }
-
-    let timing = result.timing;
-    if (result.cacheable && edgeKey) {
-      const settled = Boolean(result.settled);
-      const ttl = reusable && settled ? edgeClosedTtl : edgeOpenTtl;
-      writeEdge(edgeKey, ttl, result.body, result.contentType, {}, "Transit question cache write failed");
-
-      const putKv = (): Promise<void> => kvStore && kvKey
-        ? kvStore.put(kvKey, result.body, {
-          expirationTtl: kvTtl,
-          metadata: { contentType: result.contentType, settled: reusable && settled },
-        }).catch(() => console.warn("Last-good transit answer write failed"))
-        : Promise.resolve();
-
-      if (reusable && r2Store && r2Key && settled) {
-        if (awaitSharedWrite) {
-          let sharedStored = false;
-          try {
-            const started = performance.now();
-            await r2Store.put(r2Key, result.body, { httpMetadata: { contentType: result.contentType } });
-            sharedStored = true;
-            const metric = `store;desc=r2;dur=${(performance.now() - started).toFixed(2)}`;
-            timing = timing ? `${timing}, ${metric}` : metric;
-          } catch {
-            console.warn("Shared transit answer write failed");
-          }
-          if (!sharedStored) schedule(putKv());
-        } else {
-          timing = timing ? `${timing}, store;desc=r2` : "store;desc=r2";
-          schedule(
-            r2Store.put(r2Key, result.body, { httpMetadata: { contentType: result.contentType } })
-              .catch(() => {
-                console.warn("Shared transit answer write failed");
-                return putKv();
-              }),
-          );
+    const flightKey = edgeKey?.url ?? r2Key ?? kvKey;
+    const existing = flightKey ? refreshState.inFlight.get(flightKey) : undefined;
+    if (existing) {
+      schedule(existing);
+      const awaited = await awaitWithSignal(existing, signal);
+      if (awaited.aborted) return { ok: false, response: fallbackResponse() };
+      const outcome = awaited.value;
+      if (alwaysPersist && !outcome.sharedPersisted && outcome.fetchResult?.cacheable && edgeKey) {
+        outcome.sharedPersisted = true;
+        const timing = await persistSharedAnswer(outcome.fetchResult, {
+          reusable,
+          r2Key,
+          kvKey,
+          kvTtl,
+          awaitSharedWrite,
+        });
+        if (outcome.result.ok) {
+          return { ...outcome.result, timing };
         }
-      } else if (kvStore && kvKey) {
-        schedule(putKv());
       }
+      return materializeResult(outcome.result);
     }
 
-    return {
-      ok: true,
-      body: result.body,
-      contentType: result.contentType,
-      cached: false,
-      stale: false,
-      lastGood: false,
-      source: result.source ?? "engine",
-      timing,
-    };
+    let flightPromise: Promise<InFlightVersionedOutcome> | undefined;
+    flightPromise = (async (): Promise<InFlightVersionedOutcome> => {
+      try {
+        const result = await fetchFresh();
+        if (!result.ok) {
+          if (result.fallback) {
+            const lastGood = await readLastGood(kvKey, fallbackResponse);
+            if (lastGood.ok) return { result: lastGood, sharedPersisted: false };
+            return {
+              result: {
+                ok: false,
+                error: await serializeErrorResponse(lastGood.response),
+                ...(lastGood.failed !== undefined && { failed: lastGood.failed }),
+              },
+              sharedPersisted: false,
+            };
+          }
+          return {
+            result: { ok: false, error: await serializeErrorResponse(result.response) },
+            sharedPersisted: false,
+          };
+        }
+
+        let timing = result.timing;
+        let sharedPersisted = false;
+        if (result.cacheable && edgeKey) {
+          const settled = Boolean(result.settled);
+          const ttl = reusable && settled ? edgeClosedTtl : edgeOpenTtl;
+          writeEdge(edgeKey, ttl, result.body, result.contentType, {}, "Transit question cache write failed");
+
+          const hasPersistentTarget = Boolean(
+            (reusable && r2Store && r2Key && settled) || (kvStore && kvKey),
+          );
+          if (hasPersistentTarget && shouldPersistShared(result.timing, alwaysPersist)) {
+            sharedPersisted = true;
+            timing = await persistSharedAnswer(result, {
+              reusable,
+              r2Key,
+              kvKey,
+              kvTtl,
+              awaitSharedWrite,
+            });
+          }
+        }
+
+        return {
+          result: {
+            ok: true,
+            body: result.body,
+            contentType: result.contentType,
+            cached: false,
+            stale: false,
+            lastGood: false,
+            source: result.source ?? "engine",
+            timing,
+          },
+          fetchResult: result,
+          sharedPersisted,
+        };
+      } finally {
+        if (flightKey && refreshState.inFlight.get(flightKey) === flightPromise) {
+          refreshState.inFlight.delete(flightKey);
+        }
+      }
+    })();
+
+    if (flightKey) {
+      refreshState.inFlight.set(flightKey, flightPromise);
+      schedule(flightPromise);
+    }
+    const awaited = await awaitWithSignal(flightPromise, signal);
+    if (awaited.aborted) return { ok: false, response: fallbackResponse() };
+    return materializeResult(awaited.value.result);
   }
 
   return {

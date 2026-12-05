@@ -2,6 +2,8 @@ import {
   CLOSED_TTL,
   createAnswerCache,
   createRefreshState,
+  DEFAULT_SHARED_CACHE_MIN_ENGINE_MS,
+  DEFAULT_SHARED_WRITE_BUDGET,
   defaultEdgeCache,
   LAST_GOOD_TTL,
   OPEN_TTL,
@@ -58,6 +60,13 @@ const PUBLIC_HEADERS = noStoreHeaders(
 
 const refreshState = createRefreshState();
 
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^[0-9]+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : fallback;
+}
+
 function answerCacheFor(
   env: ProxyEnv,
   cache: EdgeCache | null | undefined,
@@ -71,6 +80,14 @@ function answerCacheFor(
     admit: authorize,
     waitUntil: ctx?.waitUntil ? (promise) => ctx.waitUntil!(promise) : null,
     refreshState,
+    minSharedWriteEngineMs: parseNonNegativeInt(
+      env.SHARED_CACHE_MIN_ENGINE_MS,
+      DEFAULT_SHARED_CACHE_MIN_ENGINE_MS,
+    ),
+    maxSharedWritesPerWindow: parseNonNegativeInt(
+      env.SHARED_CACHE_MAX_WRITES_PER_MINUTE,
+      DEFAULT_SHARED_WRITE_BUDGET,
+    ),
   });
 }
 
@@ -512,6 +529,7 @@ async function answerQuestion(
   const r2Key = reusable && storageKey ? `${SHARED_ANSWER_PREFIX}${storageKey}` : null;
   const answerCache = answerCacheFor(env, cache, authorize, ctx);
 
+  const canCoalesce = Boolean(cacheKey || r2Key || storageKey);
   const result = await answerCache.readVersioned({
     edgeKey: cacheKey,
     kvKey: storageKey,
@@ -521,6 +539,8 @@ async function answerQuestion(
     edgeOpenTtl: OPEN_TTL,
     kvTtl: LAST_GOOD_TTL,
     awaitSharedWrite: warm,
+    alwaysPersist: warm || registry || (question.stretch && reusable),
+    signal: request.signal,
     fallbackResponse: () => message(503, "engine unavailable", { "retry-after": "30" }),
     fetch: async () => {
       const headers: HeaderRecord = {};
@@ -528,9 +548,11 @@ async function answerQuestion(
       const requirePublicCity = dated && !catalog;
       if (requirePublicCity) headers["x-transit-require-public-city"] = "1";
       try {
-        const signal = deadline
-          ? AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))])
-          : request.signal;
+        const signal = canCoalesce
+          ? (deadline ? AbortSignal.timeout(Math.max(0, deadline - Date.now())) : undefined)
+          : (deadline
+            ? AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))])
+            : request.signal);
         const {
           response,
           timing,
